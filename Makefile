@@ -517,9 +517,9 @@ PROGRAMS = $(ASSEMBLY:%.s=%) $(C_CODE:%.c=%)
 # if you don't include the percent it automatically attempts to replace just the suffix of the input
 
 # C and assembly compilation files. These link and setup the runtime for the programs
-CRT        = programs/crt.s
-LINKERS    = programs/linker.lds
-ASLINKERS  = programs/aslinker.lds
+CRT        = programs/compilation/crt.s
+LINKERS    = programs/compilation/linker.lds
+ASLINKERS  = programs/compilation/aslinker.lds
 
 # make elf files from assembly code
 programs/mem/%.elf: programs/%.s $(ASLINKERS) | programs/mem
