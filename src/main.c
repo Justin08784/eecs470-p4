@@ -4,6 +4,17 @@
 - add script-callable procedures to:
 1. elf -> branch_trace (and write out to disk)
 2. accept branch_trace(s) and generate aggregate prediction metrics
+- are strongly biased not-taken (or taken; biased either way) conditional branches not added to global history in practice?
+if so how to support this? (e.g. add branch only when it is taken the first time or something)
+BTB track "strong" bias for conditional branches?
+- implement region-based BTB: prefer AMD's multi-region allocation design <with 2 branch slots per 64B region> over
+Samsung's overflow design... unsure (review Claude convo "Locating EECS 470 Verilog library")
+- Claude asserted that the direction predictor's organization (review Claude convo "Locating EECS 470 Verilog library")
+need not be tied to that of the BTB (e.g. if BTB is region-based, the direction predictor entry could be a different
+granularity than a region.) Vaguely remember that the direction predictor can be indexed by region, and all branches in
+that region (including overflow branches allocated in chained regions) compete for fixed DP slots in the entry... unsure
+- #define link GH_LEN (avoid 64 magic number); support longer GH (e.g. 128 bits)?
+- we can factor out bimodal/sc_table for gshare and tage (but I don't like unused nflushes field etc.)
 */
 
 #define ARENA_IMPLEMENTATION
@@ -433,34 +444,56 @@ static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out
 // given array of u64 windows, each packing 32 2-bit elements,
 // 1. *_win_* := index of window containing element i
 // 1. *_off_* := bit offset of element i within that window [0, 62]
-#define LOG2_NSCS_PER_U64   5
-// #define NSCS_PER_U64        (1<<LOG2_NSCS_PER_U64)
-#define u64_win_2b_el(i)    ((i) >> LOG2_NSCS_PER_U64)
-#define u64_off_2b_el(i)    (((i) & mask_from_nbits(LOG2_NSCS_PER_U64)) << 1)
+#define LOG2_NSCs_PER_U64   5
+// #define NSCs_PER_U64        (1<<LOG2_NSCs_PER_U64)
+#define u64_sc_win(i)       ((i) >> LOG2_NSCs_PER_U64)
+#define u64_sc_off(i)       (((i) & mask_from_nbits(LOG2_NSCs_PER_U64)) << 1)
 #define sc_take(sc)         (!!((sc) & 0b10))
 #define sc_next(sc, take)   ((take) ? ((sc) == 3 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
-#define U64_WIN_DEFAULT     0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
+#define U64_SC_WIN_DEFAULT  0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
+
+#define LOG2_NSC3s_PER_U64  4
+// #define NSCs_PER_U64        (1<<LOG2_NSCs_PER_U64)
+#define u64_sc3_win(i)      ((i) >> LOG2_NSC3s_PER_U64)
+#define u64_sc3_off(i)      (((i) & mask_from_nbits(LOG2_NSC3s_PER_U64)) << 2)
+#define sc3_take(sc)        (!!((sc) & 0b100))
+#define sc3_next(sc, take)  ((take) ? ((sc) == 7 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
+#define U64_SC3_WIN_DEFAULT 0x4444444444444444 // each sc is initialized to 7 (weakly taken)
 
 static inline u8 sc_get(u64 *wins, u64 i)
 {
-    return (wins[u64_win_2b_el(i)] >> u64_off_2b_el(i)) & 0b11;
+    return (wins[u64_sc_win(i)] >> u64_sc_off(i)) & 0b11;
 }
 
 static inline void sc_update(u64 *wins, u64 i, u8 sc_n)
 {
-    u64 win = u64_win_2b_el(i);
-    u64 off = u64_off_2b_el(i);
+    u64 win = u64_sc_win(i);
+    u64 off = u64_sc_off(i);
     wins[win] &= ~(0b11ull   << off);
     wins[win] |= ((u64)sc_n) << off;
 }
+
+static inline u8 sc3_get(u64 *wins, u64 i)
+{
+    return (wins[u64_sc3_win(i)] >> u64_sc3_off(i)) & 0b11;
+}
+
+static inline void sc3_update(u64 *wins, u64 i, u8 sc_n)
+{
+    u64 win = u64_sc3_win(i);
+    u64 off = u64_sc3_off(i);
+    wins[win] &= ~(0b1111ull << off);
+    wins[win] |= ((u64)sc_n) << off;
+}
+
+struct sc_table {
+
+};
 
 // saturating counters indexed by pc bits
 struct bimodal {
     // parameters
     const u64 pc_nbits;
-
-    // derived
-    const u64 pc_msk;
 
     // state
     u64 *scs;
@@ -473,7 +506,6 @@ struct gshare {
     const u64 gh_len; // length of gh we want to fold
 
     // derived
-    const u64 pc_msk;
     const u64 last; // := (GH_LEN-1) % FH_LEN
 
     // state
@@ -490,15 +522,13 @@ struct gshare gshare_init(struct arena *a, u64 fh_len, u64 gh_len)
     struct gshare rv = {
         .fh_len = fh_len,
         .gh_len = gh_len,
-
-        .pc_msk = mask_from_nbits(fh_len),
         .last   = (gh_len-1) % fh_len
     };
 
-    u64 nentries= 1 << (max(fh_len, LOG2_NSCS_PER_U64)-LOG2_NSCS_PER_U64);
-    rv.scs      = arena_push_array(a, rv.scs, nentries);
-    for (u64 i = 0; i < nentries; ++i)
-        rv.scs[i] = U64_WIN_DEFAULT;
+    u64 nwins   = 1 << (max(fh_len, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
+    rv.scs      = arena_push_array(a, rv.scs, nwins);
+    for (u64 i = 0; i < nwins; ++i)
+        rv.scs[i] = U64_SC_WIN_DEFAULT;
     rv.fhr      = 0;
     rv.nflushes = 0;
 
@@ -507,7 +537,7 @@ struct gshare gshare_init(struct arena *a, u64 fh_len, u64 gh_len)
 
 void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
 {
-    u64 idx = (pcw ^ g->fhr) & g->pc_msk;
+    u64 idx = (pcw ^ g->fhr) & mask_from_nbits(g->fh_len);
     u8 sc   = sc_get(g->scs, idx);
     g->nflushes += sc_take(sc) != take;
 
@@ -515,6 +545,46 @@ void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
     b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
     g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
 }
+
+// @Todo:
+// - use the hash function described in "TAGE, ITTAGE 2006" cited [24]
+// - DSE on ncomponents and series parameters (e.g. 8-component CBP-TAGE used (5, 9, 15, 25, 44, 76, 130))
+struct tag_u {
+    pc_t tag: 14;   // pc word address (implement tag skimping as desired)
+    u8   u  : 2;    // usefulness 2-bit sc
+};
+_Static_assert(sizeof(struct tag_u) == 2);
+
+struct tage {
+    // parameters
+    u64 ncomponents;
+    u64 idx_nbits;
+
+    // derived
+
+    // states
+    struct {
+        u64 *scs;
+    } t0; // bimodal predictor
+
+    // tagged tage tables (T1, T2, ...)
+    struct tag_u    *base_tag_us;
+    u64             *base_sc3s;
+    struct {
+        u64 L;
+        u64 tag_nbits;
+        u64 fi, ft0, ft1;
+    } *t1_etc;
+
+    // b8  use_alt_on_na;
+    // u64 u_reset_period_nbranches;
+    u64 nflushes;
+
+    // scratch
+    // struct tag_u    *cur_tag_us;
+    // struct u64      *cur_sc3s;
+};
+// global history ring (or u64 ghr for L_max <= 64) and phist stay shared, outside the tables
 
 int main(int argc, char **argv)
 {
@@ -571,18 +641,53 @@ int main(int argc, char **argv)
     u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
 
     const u64 bimodal_pc_nbits = 10;
-    struct bimodal bimodal = {
-        .pc_nbits   = bimodal_pc_nbits ,
-        .pc_msk     = mask_from_nbits(bimodal_pc_nbits)
-    };
+    struct bimodal bimodal = {.pc_nbits=10};
     {
         __Assert(bimodal.pc_nbits <= PC_NBITS);
-        u64 nentries    = 1 << (max(bimodal.pc_nbits, LOG2_NSCS_PER_U64)-LOG2_NSCS_PER_U64);
-        bimodal.scs     = arena_push_array(persist, bimodal.scs, nentries);
-        for (u64 i = 0; i < nentries; ++i)
-            bimodal.scs[i] = U64_WIN_DEFAULT;
+        u64 nwins   = 1 << (max(bimodal.pc_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
+        bimodal.scs = arena_push_array(persist, bimodal.scs, nwins);
+        for (u64 i = 0; i < nwins; ++i)
+            bimodal.scs[i] = U64_SC_WIN_DEFAULT;
         bimodal.nflushes= 0;
     }
+
+    struct tage tage = {0};
+    {
+        const u64 ncomponents   = 7;
+        const u64 idx_nbits     = 10;
+
+        tage.ncomponents= ncomponents;
+        tage.idx_nbits  = idx_nbits;
+        __Assert(tage.ncomponents > 1);
+        __Assert(tage.idx_nbits <= PC_NBITS);
+
+        const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
+        const u64 ntagged_components    = ncomponents-1;
+
+        tage.t1_etc= arena_push_array(persist, tage.t1_etc, ntagged_components);
+        tage.t0.scs= arena_push_array(persist, tage.t0.scs, nsc_wins);
+        for (u64 i = 0; i < nsc_wins; ++i)
+            tage.t0.scs[i] = U64_SC_WIN_DEFAULT;
+
+        const u64 ntagged_entries       =(1 << idx_nbits) * ntagged_components;
+        const u64 nsc3_wins_per_table   = 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)-LOG2_NSC3s_PER_U64);
+        const u64 ntotal_sc3_wins = nsc3_wins_per_table * ntagged_components;
+        tage.base_tag_us = arena_push_array(persist, tage.base_tag_us,ntagged_entries); // zeroed already
+        tage.base_sc3s   = arena_push_array(persist, tage.base_sc3s,  ntotal_sc3_wins);
+        for (u64 i = 0; i < ntotal_sc3_wins; ++i)
+            tage.base_sc3s[i] = U64_SC3_WIN_DEFAULT;
+        for (u64 i = 0; i < ntagged_components; ++i) {
+            tage.t1_etc[i].L        = 1 << (i+1);
+            tage.t1_etc[i].tag_nbits= idx_nbits; // @Todo: this can be configurable per table/component
+            tage.t1_etc[i].fi       = 0;
+            tage.t1_etc[i].ft0      = 0;
+            tage.t1_etc[i].ft1      = 0;
+        }
+        __Assert(tage.t1_etc[ntagged_components-1].L <= 64); // GH_LEN
+
+        tage.nflushes = 0;
+    }
+
 
     struct gshare gshare_classic= gshare_init(persist, 10, 10);
     struct gshare gshare_fold   = gshare_init(persist, 10, 32);
@@ -599,11 +704,24 @@ int main(int argc, char **argv)
 
             pc_t pcw    = addr->pc >> 2;
             { // bimodal
-                u64 idx = pcw & bimodal.pc_msk;
+                u64 idx = pcw & mask_from_nbits(bimodal.pc_nbits);
                 u8 sc   = sc_get(bimodal.scs, idx);
                 bimodal.nflushes += sc_take(sc) != md->take;
 
                 sc_update(bimodal.scs, idx, sc_next(sc, md->take));
+            }
+
+            { // tage
+                // update_fh()
+
+    // u64 idx = (pcw ^ g->fhr) & g->pc_msk;
+    // u8 sc   = sc_get(g->scs, idx);
+    // g->nflushes += sc_take(sc) != take;
+
+    // sc_update(g->scs, idx, sc_next(sc, take));
+    // b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
+    // g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
+
             }
 
             gshare_update(&gshare_classic,  pcw, ghr, md->take);
