@@ -213,7 +213,7 @@ enum mul_funct3 : u8 {
                         |   (((insn).raw >> 9)  & 0x800u)              /* [11]    <- inst[20]         */ \
                         |   (((insn).raw >> 20) & 0x7feu))             /* [10:1]  <- inst[30:21]      */
 
-#define WFI 0b00010000010100000000000001110011 
+#define WFI 0b00010000010100000000000001110011
 
 struct cpu {
     pc_t pc;
@@ -452,13 +452,15 @@ static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out
 #define sc_next(sc, take)   ((take) ? ((sc) == 3 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
 #define U64_SC_WIN_DEFAULT  0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
 
+// 3-bit counters, each in a 4-bit slot: 16 per u64
 #define LOG2_NSC3s_PER_U64  4
 // #define NSCs_PER_U64        (1<<LOG2_NSCs_PER_U64)
 #define u64_sc3_win(i)      ((i) >> LOG2_NSC3s_PER_U64)
 #define u64_sc3_off(i)      (((i) & mask_from_nbits(LOG2_NSC3s_PER_U64)) << 2)
 #define sc3_take(sc)        (!!((sc) & 0b100))
 #define sc3_next(sc, take)  ((take) ? ((sc) == 7 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
-#define U64_SC3_WIN_DEFAULT 0x4444444444444444 // each sc is initialized to 7 (weakly taken)
+#define sc3_weak(sc)        ((sc) == 3 || (sc) == 4)
+#define U64_SC3_WIN_DEFAULT 0x4444444444444444 // each sc is initialized to 4 (weakly taken)
 
 static inline u8 sc_get(u64 *wins, u64 i)
 {
@@ -475,7 +477,7 @@ static inline void sc_update(u64 *wins, u64 i, u8 sc_n)
 
 static inline u8 sc3_get(u64 *wins, u64 i)
 {
-    return (wins[u64_sc3_win(i)] >> u64_sc3_off(i)) & 0b11;
+    return (wins[u64_sc3_win(i)] >> u64_sc3_off(i)) & 0b111;
 }
 
 static inline void sc3_update(u64 *wins, u64 i, u8 sc_n)
@@ -485,10 +487,6 @@ static inline void sc3_update(u64 *wins, u64 i, u8 sc_n)
     wins[win] &= ~(0b1111ull << off);
     wins[win] |= ((u64)sc_n) << off;
 }
-
-struct sc_table {
-
-};
 
 // saturating counters indexed by pc bits
 struct bimodal {
@@ -555,36 +553,188 @@ struct tag_u {
 };
 _Static_assert(sizeof(struct tag_u) == 2);
 
+struct tage_tagged {
+    u64 L;
+    u64 tag_nbits;
+    u64 fi, ft0, ft1;
+};
+
 struct tage {
     // parameters
     u64 ncomponents;
     u64 idx_nbits;
-
-    // derived
+    u64 path_nbits;     // path history bits folded into the index (16 in the 2006 paper)
+    u64 u_reset_period; // conditional branches between u-column resets (256K in the 2006 paper)
 
     // states
     struct {
         u64 *scs;
     } t0; // bimodal predictor
 
-    // tagged tage tables (T1, T2, ...)
-    struct tag_u    *base_tag_us;
-    u64             *base_sc3s;
-    struct {
-        u64 L;
-        u64 tag_nbits;
-        u64 fi, ft0, ft1;
-    } *t1_etc;
+    // tagged tage tables (T1, T2, ...); entry j of T_i is at (i-1)*(1<<idx_nbits) + j
+    struct tag_u        *base_tag_us;
+    u64                 *base_sc3s;     // element (i-1)*nsc3s_per_table + j
+    struct tage_tagged  *t1_etc;
 
-    // b8  use_alt_on_na;
-    // u64 u_reset_period_nbranches;
+    i8  use_alt_on_na;  // 4-bit signed counter: >= 0 means use altpred on newly allocated entries
+    u64 u_tick;         // conditional branches seen, for the u reset
+    u64 rng;            // xorshift state for allocation choice
+
     u64 nflushes;
 
     // scratch
-    // struct tag_u    *cur_tag_us;
-    // struct u64      *cur_sc3s;
+    u64 *_idx;
+    u64 *_tag;
+    u64 *_cand;
 };
 // global history ring (or u64 ghr for L_max <= 64) and phist stay shared, outside the tables
+
+static inline u64 xorshift64(u64 *s)
+{
+    u64 x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return *s = x;
+}
+
+// gem5 TAGEBase::F: fold `size` path bits into W bits, rotated by table number `bank` (bank < W, size <= 2W)
+static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
+{
+    A &= mask_from_nbits(size);
+    u64 A1 = A & mask_from_nbits(W);
+    u64 A2 = A >> W;
+    A2 = ((A2 << bank) & mask_from_nbits(W)) + (A2 >> (W - bank));
+    A  = A1 ^ A2;
+    return ((A << bank) & mask_from_nbits(W)) + (A >> (W - bank));
+}
+
+// Predict, count the misprediction, then update (immediate update), following
+// Seznec & Michaud 2006, sections 3.2.1-3.2.4. ghr/phr are the histories *before* this branch.
+void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
+{
+    const u64 ntagged_components= t->ncomponents - 1;   // tagged tables T1..TN
+    const u64 idx_nbits         = t->idx_nbits;
+    const u64 nentries          = 1ull << idx_nbits;
+    const u64 nsc3s_per_table   = max(nentries, 1ull << LOG2_NSC3s_PER_U64);
+
+    u64 *idx = t->_idx;
+    u64 *tag = t->_tag;
+
+    #define tag_u(tagged_component_index)   (&t->base_tag_us[((tagged_component_index)-1)*nentries          + idx[(tagged_component_index)-1]])
+    #define sc3_idx(tagged_component_index) (                ((tagged_component_index)-1)*nsc3s_per_table   + idx[(tagged_component_index)-1])
+
+    // index and tag for every tagged table
+    for (u64 i = 1; i <= ntagged_components; ++i) {
+        struct tage_tagged *ti = &t->t1_etc[i-1];
+        u64 sh  = (idx_nbits > i ? idx_nbits - i : i - idx_nbits) + 1;
+        u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, i);
+        idx[i-1]= (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        tag[i-1]= (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
+    }
+
+    // provider = longest hitting table, alt = next longest hitting table; 0 = bimodal base
+    u64 provider= 0;
+    u64 alt     = 0;
+    for (u64 i = ntagged_components; i >= 1; --i) {
+        if (tag_u(i)->tag != tag[i-1])
+            continue;
+
+        if (!provider) {
+            provider = i;
+        } else {
+            alt = i;
+            break;
+        }
+    }
+
+    u64 base_idx    = pcw & mask_from_nbits(idx_nbits);
+    u8  base_sc     = sc_get(t->t0.scs, base_idx);
+    b8  base_pred   = sc_take(base_sc);
+
+    u8  provider_ctr    = provider  ? sc3_get(t->base_sc3s, sc3_idx(provider))      : 0;
+    b8  provider_pred   = provider  ? sc3_take(provider_ctr)                        : base_pred;
+    b8  alt_pred        = alt       ? sc3_take(sc3_get(t->base_sc3s, sc3_idx(alt))) : base_pred;
+
+    // 3.2.4: newly allocated := u == 0 and weak counter
+    b8  newly_alloc = provider && tag_u(provider)->u == 0 && sc3_weak(provider_ctr);
+    b8  pred        = (newly_alloc && t->use_alt_on_na >= 0) ? alt_pred : provider_pred;
+    t->nflushes    += pred != take;
+
+    if (newly_alloc && provider_pred != alt_pred) {
+        if (alt_pred == take) {
+            if (t->use_alt_on_na < 7)
+                ++t->use_alt_on_na;
+        } else {
+            if (t->use_alt_on_na > -8)
+                --t->use_alt_on_na;
+        }
+    }
+
+    // 3.2.2: on a misprediction, allocate one entry in a table longer than the provider
+    if (pred != take && provider < ntagged_components) {
+        u64 *cand= t->_cand;
+        u64 ncand = 0;
+
+        for (u64 i = provider+1; i <= ntagged_components; ++i)
+            if (tag_u(i)->u == 0)
+                cand[ncand++] = i;
+
+        if (ncand == 0) {
+            // (A.2) no free entry: age every candidate instead
+            for (u64 i = provider+1; i <= ntagged_components; ++i)
+                --tag_u(i)->u;
+        } else {
+            // (B) each shorter candidate is twice as likely as the next: P(cand[r]) ∝ 2^(ncand-1-r)
+            u64 x = xorshift64(&t->rng) % ((1ull << ncand) - 1);
+            u64 r = 0;
+            u64 w = 1ull << (ncand - 1);
+            while (x >= w) {
+                x -= w;
+                w >>= 1;
+                ++r;
+            }
+            u64 k = cand[r];
+
+            // (C) weak correct counter, u = 0
+            struct tag_u *e = tag_u(k);
+            e->tag  = tag[k-1];
+            e->u    = 0;
+            sc3_update(t->base_sc3s, sc3_idx(k), take ? 4 : 3);
+        }
+    }
+
+    // provider's prediction counter is always updated
+    if (provider)   sc3_update(t->base_sc3s,sc3_idx(provider), sc3_next(provider_ctr, take));
+    else            sc_update(t->t0.scs,    base_idx, sc_next(base_sc, take));
+
+    // provider's u moves only when its prediction differs from altpred
+    if (provider && provider_pred != alt_pred) {
+        struct tag_u *e = tag_u(provider);
+        e->u = sc_next(e->u, provider_pred == take);
+    }
+
+    // graceful u reset: clear the MSB column, then the LSB column, alternating each period
+    if (++t->u_tick % t->u_reset_period == 0) {
+        u8 keep = ((t->u_tick / t->u_reset_period) & 1) ? 0b01 : 0b10;
+        for (u64 e = 0; e < ntagged_components*nentries; ++e)
+            t->base_tag_us[e].u &= keep;
+    }
+
+    // folded histories: shift in `take`, shift out the bit at age L-1
+    for (u64 i = 1; i <= ntagged_components; ++i) {
+        struct tage_tagged *ti = &t->t1_etc[i-1];
+        u64 L   = ti->L;
+        u64 T   = ti->tag_nbits;
+        b8  out = (ghr >> (L-1)) & 1;
+        ti->fi  = update_fh(ti->fi,  idx_nbits, (L-1) % idx_nbits,  take, out);
+        ti->ft0 = update_fh(ti->ft0, T,         (L-1) % T,          take, out);
+        ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
+    }
+
+    #undef tag_u
+    #undef sc3_idx
+}
 
 int main(int argc, char **argv)
 {
@@ -639,8 +789,8 @@ int main(int argc, char **argv)
     u64 always_ntake_nflushes   = 0;
 
     u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
+    u64 phr = 0; // path history register, word bits (pc[2]) of pcs of last 64 conditional branches
 
-    const u64 bimodal_pc_nbits = 10;
     struct bimodal bimodal = {.pc_nbits=10};
     {
         __Assert(bimodal.pc_nbits <= PC_NBITS);
@@ -656,13 +806,17 @@ int main(int argc, char **argv)
         const u64 ncomponents   = 7;
         const u64 idx_nbits     = 10;
 
-        tage.ncomponents= ncomponents;
-        tage.idx_nbits  = idx_nbits;
+        tage.ncomponents    = ncomponents;
+        tage.idx_nbits      = idx_nbits;
+        tage.path_nbits     = 16;
+        tage.u_reset_period = 1 << 18;
         __Assert(tage.ncomponents > 1);
         __Assert(tage.idx_nbits <= PC_NBITS);
 
         const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
         const u64 ntagged_components    = ncomponents-1;
+        __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
+        __Assert(tage.path_nbits <= 2*idx_nbits); // path_fold folds once
 
         tage.t1_etc= arena_push_array(persist, tage.t1_etc, ntagged_components);
         tage.t0.scs= arena_push_array(persist, tage.t0.scs, nsc_wins);
@@ -672,7 +826,7 @@ int main(int argc, char **argv)
         const u64 ntagged_entries       =(1 << idx_nbits) * ntagged_components;
         const u64 nsc3_wins_per_table   = 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)-LOG2_NSC3s_PER_U64);
         const u64 ntotal_sc3_wins = nsc3_wins_per_table * ntagged_components;
-        tage.base_tag_us = arena_push_array(persist, tage.base_tag_us,ntagged_entries); // zeroed already
+        tage.base_tag_us = arena_push_array(persist, tage.base_tag_us,ntagged_entries); // zeroed
         tage.base_sc3s   = arena_push_array(persist, tage.base_sc3s,  ntotal_sc3_wins);
         for (u64 i = 0; i < ntotal_sc3_wins; ++i)
             tage.base_sc3s[i] = U64_SC3_WIN_DEFAULT;
@@ -682,10 +836,18 @@ int main(int argc, char **argv)
             tage.t1_etc[i].fi       = 0;
             tage.t1_etc[i].ft0      = 0;
             tage.t1_etc[i].ft1      = 0;
+            __Assert(tage.t1_etc[i].tag_nbits >= 2 && tage.t1_etc[i].tag_nbits <= 14); // ft1 width >= 1; tag_u.tag is 14 bits
         }
         __Assert(tage.t1_etc[ntagged_components-1].L <= 64); // GH_LEN
 
-        tage.nflushes = 0;
+        tage.use_alt_on_na  = 0;
+        tage.u_tick         = 0;
+        tage.rng            = 0x9E3779B97F4A7C15ull;
+        tage.nflushes       = 0;
+
+        tage._idx = arena_push_array(persist, tage._idx,    ntagged_components);
+        tage._tag = arena_push_array(persist, tage._tag,    ntagged_components);
+        tage._cand= arena_push_array(persist, tage._cand,   ntagged_components);
     }
 
 
@@ -711,23 +873,13 @@ int main(int argc, char **argv)
                 sc_update(bimodal.scs, idx, sc_next(sc, md->take));
             }
 
-            { // tage
-                // update_fh()
-
-    // u64 idx = (pcw ^ g->fhr) & g->pc_msk;
-    // u8 sc   = sc_get(g->scs, idx);
-    // g->nflushes += sc_take(sc) != take;
-
-    // sc_update(g->scs, idx, sc_next(sc, take));
-    // b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
-    // g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
-
-            }
+            tage_update(&tage, pcw, ghr, phr, md->take);
 
             gshare_update(&gshare_classic,  pcw, ghr, md->take);
             gshare_update(&gshare_fold,     pcw, ghr, md->take);
 
             ghr = (ghr << 1) | (md->take & 1);
+            phr = (phr << 1) | ((addr->pc >> 2) & 1);
         }
     }
 
@@ -737,5 +889,6 @@ int main(int argc, char **argv)
     printf("bimodal:        %llu\n", bimodal.nflushes);
     printf("gshare_classic: %llu\n", gshare_classic.nflushes);
     printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
+    printf("tage:           %llu\n", tage.nflushes);
 
 }
