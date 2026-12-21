@@ -1,19 +1,37 @@
+
+/*
+@Todo:
+- add script-callable procedures to:
+1. elf -> branch_trace (and write out to disk)
+2. accept branch_trace(s) and generate aggregate prediction metrics
+*/
+
 #define ARENA_IMPLEMENTATION
 #define DS_IMPLEMENTATION
 #include "ds.h"
 
-// #include <math.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 
-// #define DW_NBYTES   8       // double word (= u64)
-#define BIN_NBYTES  0x10000 // 65536 B
-// #define BIN_NDW     0x2000  // 65536 B / (8B/dw) = 8192 dw
-#define NREGS       32
+// #define DW_NBYTES       8       // double word (= u64)
+#define waddr_from_baddr(b)     ((b) >> 2) // word address from byte address
+// #define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
 
-// #define MAX_NINSNS  1000
-#define MAX_NINSNS  UINT64_MAX
+#define BIN_NBYTES      0x10000 // 65536 B
+_Static_assert(BIN_NBYTES && !(BIN_NBYTES & 0b111)); // non-zero and double-word aligned
+#define MAX_ADDR        (BIN_NBYTES-1)
+// #define BIN_NDW         dwaddr_from_baddr(BIN_NBYTES)
+#define NREGS           32
+
+typedef u16 pc_t;       // byte address
+typedef u32 pc_overflow_t;   // byte address
+#define PC_NBITS        (8*sizeof(pc_t))
+#define MAX_PC_VALUE    ((u64) ((pc_t)(~0ull)))
+_Static_assert(MAX_ADDR == MAX_PC_VALUE, "pc type either too big or too small bro");
+_Static_assert(sizeof(pc_t) < sizeof(pc_overflow_t), "pc overflow type too small bro");
+
+#define mask_from_nbits(n) ((1ull<<(n))-1)
 
 // Bit-fields are listed LSB first: GCC and Clang allocate them from bit 0 on
 // little-endian targets, the reverse of a SystemVerilog packed struct.
@@ -131,11 +149,11 @@ enum load_funct3 : u8 {
     FUNCT3_LHU  = 0b101
 };
 
-// enum store_funct3 : u8 {
-//     FUNCT3_SB   = 0b000,
-//     FUNCT3_SH   = 0b001,
-//     FUNCT3_SW   = 0b010
-// };
+enum store_funct3 : u8 {
+    FUNCT3_SB   = 0b000,
+    FUNCT3_SH   = 0b001,
+    FUNCT3_SW   = 0b010
+};
 
 enum imm_funct3 : u8 {
     FUNCT3_ADDI = 0b000,
@@ -186,185 +204,420 @@ enum mul_funct3 : u8 {
 
 #define WFI 0b00010000010100000000000001110011 
 
+struct cpu {
+    pc_t pc;
+    u32 reg[NREGS];
+    u8 *mem;
+
+    b8 halt;
+    u64 ninsns;
+};
+
+struct branch_md {
+    u16 cond        : 1;
+    u16 take        : 1;
+    u16 jalr        : 1;
+    u16 rd          : 5;
+    u16 rs1         : 5;
+
+    // hints are from riscv-unprivileged manual, 2.5.1
+    // both hints are active iff (is_rd && is_rs1 && !eq) --> pop, then push
+    u16 hint_ret    : 1;
+    u16 hint_call   : 1;
+};
+
+struct status {
+    b8 is_branch;
+
+    struct {
+        pc_t pc, target;
+        struct branch_md md;
+    } branch;
+};
+
+void step(struct cpu *cpu, struct status *status)
+{
+    #define is_link(reg) ((reg) == 1 || (reg) == 5)
+
+    u32 *reg= cpu->reg;
+    u8 *mem = cpu->mem;
+    struct insn insn = (struct insn){.raw = ((u32 *)mem)[waddr_from_baddr(cpu->pc)]};
+    status->is_branch = 0;
+
+    const pc_overflow_t pc_p4 = cpu->pc + 4;
+    pc_overflow_t pc_n = pc_p4;
+    switch (insn.opcode) {
+    default:        __Trap_and_print("unknown opcode");
+    case OP_LUI:    reg[insn.u.rd] = signext_uimm(insn);      break;
+    case OP_AUIPC:  reg[insn.u.rd] = cpu->pc + signext_uimm(insn); break;
+    case OP_JAL: {
+        u8 rdi = insn.i.rd;
+
+        pc_n = cpu->pc + signext_jimm(insn);
+        reg[rdi] = pc_p4;
+
+        status->is_branch = 1;
+        status->branch.pc       = cpu->pc;
+        status->branch.target   = pc_n;
+        status->branch.md = (struct branch_md){
+            .cond       = 0,
+            .take       = 1,
+            .jalr       = 0,
+            .rd         = rdi,
+            .hint_call  = is_link(rdi)
+        };
+        break;
+    }
+    case OP_JALR: {
+        u8 rdi  = insn.i.rd;
+        u8 rs1i = insn.i.rs1;
+
+        pc_n = (reg[rs1i] + signext_iimm(insn)) & ~1;
+        reg[rdi] = pc_p4;
+
+        b8 is_rdi   = is_link(rdi);
+        b8 is_rs1i  = is_link(rs1i);
+        b8 eq       = rdi == rs1i;
+        status->is_branch       = 1;
+        status->branch.pc       = cpu->pc;
+        status->branch.target   = pc_n;
+        status->branch.md = (struct branch_md){
+            .cond       = 0,
+            .take       = 1,
+            .jalr       = 1,
+            .rd         = rdi,
+            .rs1        = rs1i,
+            .hint_ret   = (!is_rdi &&  is_rs1i) || (is_rdi && is_rs1i && !eq),
+            .hint_call  = (is_rdi  && !is_rs1i) || (is_rdi && is_rs1i),
+        };
+        break;
+    }
+    case OP_BRANCH: {
+        u32 target = cpu->pc + signext_bimm(insn);
+        u32 rs1 = reg[insn.b.rs1];
+        u32 rs2 = reg[insn.b.rs2];
+        b8 take;
+        switch (insn.b.funct3) {
+        default:            __Trap_and_print("unknown branch funct3");
+        case FUNCT3_BEQ:    take = rs1 == rs2;              break;
+        case FUNCT3_BNE:    take = rs1 != rs2;              break;
+        case FUNCT3_BLT:    take = ((i32)rs1) <  ((i32)rs2);break;
+        case FUNCT3_BGE:    take = ((i32)rs1) >= ((i32)rs2);break;
+        case FUNCT3_BLTU:   take = rs1 < rs2;               break;
+        case FUNCT3_BGEU:   take = rs1 >= rs2;              break;
+        }
+        pc_n = take ? target : pc_p4;
+
+        status->is_branch       = 1;
+        status->branch.pc       = cpu->pc;
+        status->branch.target   = target;
+        status->branch.md = (struct branch_md){
+            .cond   = 1,
+            .take   = take,
+            .rs1    = insn.b.rs1
+        };
+        break;
+    }
+    case OP_LOAD: {
+        u32 addr = reg[insn.i.rs1] + signext_iimm(insn);
+        __Assert((insn.i.funct3 & 0b11) != 0b11);
+        u32 size = 1u << (insn.i.funct3 & 0b11);            // LB/LBU 1, LH/LHU 2, LW 4
+        __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
+        u32 v = 0;
+        memcpy(&v, mem + addr, size);                      // little-endian host
+
+        switch (insn.i.funct3) {
+        default:            __Trap_and_print("unknown load funct3");
+        case FUNCT3_LB:     v = (u32)(i8)v; break;
+        case FUNCT3_LH:     v = (u32)(i16)v;break;
+        case FUNCT3_LW:                     break;
+        case FUNCT3_LBU:                    break;
+        case FUNCT3_LHU:                    break;
+        }
+        reg[insn.i.rd] = v;
+        break;
+    }
+    case OP_STORE: {
+        u32 v = reg[insn.s.rs2];
+        u32 addr = reg[insn.s.rs1] + signext_simm(insn);
+        __Assert(insn.s.funct3 <= FUNCT3_SW);
+        u32 size = 1u << insn.s.funct3;                     // SB 1, SH 2, SW 4
+        __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
+        memcpy(mem + addr, &v, size);
+        break;
+    }
+    case OP_IMM: {
+        u32 imm = signext_iimm(insn);
+        u32 rs1 = reg[insn.i.rs1];
+        u32 shamt = (insn.raw >> 20) & 0b11111;
+        u32 v;
+        switch (insn.i.funct3) {
+        default:            __Trap_and_print("unknown imm funct3");
+        case FUNCT3_ADDI: v = rs1 + imm;                break;
+        case FUNCT3_SLTI: v = ((i32)rs1) < ((i32)imm);  break;
+        case FUNCT3_SLTIU:v = rs1 < imm;                break;
+        case FUNCT3_XORI: v = rs1 ^ imm;                break;
+        case FUNCT3_ORI:  v = rs1 | imm;                break;
+        case FUNCT3_ANDI: v = rs1 & imm;                break;
+        case FUNCT3_SLLI: v = rs1 << shamt;             break;
+        case FUNCT3_SRLI_OR_SRAI:
+            v = qry(insn, 30)
+        ?   ((i32)rs1)  >> shamt    // SRAI
+        :   rs1         >> shamt;   // SRLI
+            break;
+        }
+        reg[insn.i.rd] = v;
+        break;
+    }
+    case OP_R: {
+        u32 rs1 = reg[insn.r.rs1];
+        u32 rs2 = reg[insn.r.rs2];
+        u32 shamt = rs2 & 0b11111;
+        u32 v;
+        switch (insn.r.funct7) {
+        default:
+            __Trap_and_print("unknown OP funct7");
+            break;
+        case 0x00:
+        case 0x20:
+            switch (insn.r.funct3) {
+            case FUNCT3_ADD_OR_SUB: v = qry(insn, 30) ? rs1 - rs2 : rs1 + rs2;                  break;
+            case FUNCT3_SLL:        v = rs1 << shamt;                                           break;
+            case FUNCT3_SLT:        v = (i32)rs1 < (i32)rs2;                                    break;
+            case FUNCT3_SLTU:       v = rs1 < rs2;                                              break;
+            case FUNCT3_XOR:        v = rs1 ^ rs2;                                              break;
+            case FUNCT3_SRL_OR_SRA: v = qry(insn, 30) ? (u32)((i32)rs1 >> shamt) : rs1 >> shamt;break;
+            case FUNCT3_OR:         v = rs1 | rs2;                                              break;
+            case FUNCT3_AND:        v = rs1 & rs2;                                              break;
+            }
+            break;
+        case 0x01:                          // M extension
+            switch (insn.r.funct3) {
+            default:            __Trap_and_print("div/rem not supported");                      break;
+            case FUNCT3_MUL:    v = rs1 * rs2;                                                  break; // 000
+            case FUNCT3_MULH:   v = (u32)((u64)((i64)(i32)rs1 * (i64)(i32)rs2) >> 32);          break; // 001
+            case FUNCT3_MULHSU: v = (u32)((u64)((i64)(i32)rs1 * (i64)rs2) >> 32);               break; // 010
+            case FUNCT3_MULHU:  v = (u32)(((u64)rs1 * rs2) >> 32);                              break; // 011
+            }
+            break;
+        }
+        reg[insn.r.rd] = v;
+        break;
+    }
+    case OP_FENCE:
+        __Trap_and_print("todo: OP_FENCE");
+        break;
+    case OP_SYSTEM:
+        if (insn.raw == WFI)    cpu->halt = 1;
+        else                    __Trap_and_print("unknown SYSTEM insn");
+        // Note: we ignore CSRRW, CSRRS, CSRRC. Although default p3 decode handles these, they don't do anything.
+        break;
+    }
+
+    reg[0] = 0;
+    __Assert(((pc_n & 0b11)) == 0 && (pc_n < BIN_NBYTES)); // check word-aligned and within range
+    cpu->pc = (pc_t)pc_n;
+    ++cpu->ninsns;
+
+    #undef is_link
+}
+
+// last(_index) := (GH_LEN-1) % FH_LEN
+static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out)
+{
+    u64 rv = fhr ^ ((u64)shf_out << last);
+    rv = ((rv << 1) | (rv >> (fh_len - 1))) & mask_from_nbits(fh_len);  // rotate left by 1
+    return rv ^ (shf_in & 1);
+}
+
+// given array of u64 windows, each packing 32 2-bit elements,
+// 1. *_win_* := index of window containing element i
+// 1. *_off_* := bit offset of element i within that window [0, 62]
+#define LOG2_NSCS_PER_U64   5
+// #define NSCS_PER_U64        (1<<LOG2_NSCS_PER_U64)
+#define u64_win_2b_el(i)    ((i) >> LOG2_NSCS_PER_U64)
+#define u64_off_2b_el(i)    (((i) & mask_from_nbits(LOG2_NSCS_PER_U64)) << 1)
+#define sc_take(sc)         (!!((sc) & 0b10))
+#define sc_next(sc, take)   ((take) ? ((sc) == 3 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
+#define U64_WIN_DEFAULT     0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
+
+static inline u8 sc_get(u64 *wins, u64 i)
+{
+    return (wins[u64_win_2b_el(i)] >> u64_off_2b_el(i)) & 0b11;
+}
+
+static inline void sc_update(u64 *wins, u64 i, u8 sc_n)
+{
+    u64 win = u64_win_2b_el(i);
+    u64 off = u64_off_2b_el(i);
+    wins[win] &= ~(0b11ull   << off);
+    wins[win] |= ((u64)sc_n) << off;
+}
+
+// saturating counters indexed by pc bits
+struct bimodal {
+    // parameters
+    const u64 pc_nbits;
+
+    // derived
+    const u64 pc_msk;
+
+    // state
+    u64 *scs;
+    u64 nflushes;
+};
+
+struct gshare {
+    // parameters
+    const u64 fh_len; // length of folded history
+    const u64 gh_len; // length of gh we want to fold
+
+    // derived
+    const u64 pc_msk;
+    const u64 last; // := (GH_LEN-1) % FH_LEN
+
+    // state
+    u64 *scs;
+    u64 fhr;
+    u64 nflushes;
+};
+
+struct gshare gshare_init(struct arena *a, u64 fh_len, u64 gh_len)
+{
+    __Assert(fh_len <= PC_NBITS);
+    __Assert(gh_len <= 64);
+
+    struct gshare rv = {
+        .fh_len = fh_len,
+        .gh_len = gh_len,
+
+        .pc_msk = mask_from_nbits(fh_len),
+        .last   = (gh_len-1) % fh_len
+    };
+
+    u64 nentries= 1 << (max(fh_len, LOG2_NSCS_PER_U64)-LOG2_NSCS_PER_U64);
+    rv.scs      = arena_push_array(a, rv.scs, nentries);
+    for (u64 i = 0; i < nentries; ++i)
+        rv.scs[i] = U64_WIN_DEFAULT;
+    rv.fhr      = 0;
+    rv.nflushes = 0;
+
+    return rv;
+}
+
+void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
+{
+    u64 idx = (pcw ^ g->fhr) & g->pc_msk;
+    u8 sc   = sc_get(g->scs, idx);
+    g->nflushes += sc_take(sc) != take;
+
+    sc_update(g->scs, idx, sc_next(sc, take));
+    b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
+    g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
+}
+
 int main(int argc, char **argv)
 {
     struct arena *persist   = arena_alloc(64*GB, 1*MB);
-    struct arena *temp      = arena_alloc(64*GB, 1*MB);
+    // struct arena *temp      = arena_alloc(64*GB, 1*MB);
 
-    u8  *memB   = arena_push_array(persist, memB, BIN_NBYTES);
-    u32 *memW   = (u32 *)memB;
+    struct cpu cpu = {0};
+    u64 max_ninsns = UINT64_MAX;
     {
-        FILE *bin_file;
+        cpu.mem = arena_push_array(persist, cpu.mem, BIN_NBYTES);
+        FILE *bin_file = NULL;
         char **tmp_argv = argv + 1;
         u64 tmp_argc    = argc - 1;
         for (u64 i = 0; i < tmp_argc; i += 2) {
             if (!strcmp(tmp_argv[i], "-f")) bin_file = fopen(tmp_argv[i+1], "rb");
+            if (!strcmp(tmp_argv[i], "-c")) max_ninsns = strtoull(tmp_argv[i+1], NULL, 10);
         }
         __Assert(bin_file);
         fseek(bin_file, 0L, SEEK_END);
         __Assert(ftell(bin_file) == BIN_NBYTES);
         rewind(bin_file);
-        __Assert(fread(memB, sizeof(*memB), BIN_NBYTES, bin_file) == BIN_NBYTES);
+        __Assert(fread(cpu.mem, sizeof(*cpu.mem), BIN_NBYTES, bin_file) == BIN_NBYTES);
     }
 
-    // u64 *memDW  = (u64 *)memB;
+    struct pc_target {pc_t pc, target;};
+    struct arena *branch_mds_backing = arena_alloc(64*GB, 1*MB);
+    struct branch_history {
+        u64 nbranches;
+        struct pc_target *addrs;
+        struct branch_md *mds;
+    } hist = {
+        .nbranches  = 0,
+        .addrs      = arena_align(persist,            __alignof__(*hist.addrs)),
+        .mds        = arena_align(branch_mds_backing, __alignof__(*hist.mds))
+    };
+
+    for (struct status status; cpu.ninsns < max_ninsns && !cpu.halt;) {
+        step(&cpu, &status);
+
+        if (status.is_branch) {
+            *(struct pc_target *)arena_push_one(persist, hist.addrs)            = (struct pc_target){.pc=status.branch.pc, .target=status.branch.target};
+            *(struct branch_md *)arena_push_one(branch_mds_backing, hist.mds)   = status.branch.md;
+            ++hist.nbranches;
+        }
+    }
+
     // for (u64 i = 0; i < 32; ++i) {
-    //     printf("m[%8llx]: %016llx\n", DW_NBYTES*i, memDW[i]);
+    //     printf("m[%8llx]: %x, %x\n", i, hist.addrs[i].pc, hist.addrs[i].target);
     // }
 
-    u64 ninsns = 0;
-    u32 pc = 0;
-    u32 reg[NREGS] = {0};
+    u64 always_take_nflushes    = 0;
+    u64 always_ntake_nflushes   = 0;
 
-    for (; ninsns < MAX_NINSNS; ++ninsns) {
-        __Assert(((pc & 0b11)) == 0 && (pc < BIN_NBYTES)); // check word-aligned and within range
-        struct insn insn = (struct insn){.raw = memW[pc >> 2]};
+    u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
 
-        const u32 pc_p4 = pc + 4;
-        u32 pc_n = pc_p4;
-        i8 halt = 0;
-        switch (insn.opcode) {
-        default:        __Trap_and_print("unknown opcode");
-        case OP_LUI:    reg[insn.u.rd] = signext_uimm(insn);      break;
-        case OP_AUIPC:  reg[insn.u.rd] = pc + signext_uimm(insn); break;
-        case OP_JAL: {
-            pc_n = pc + signext_jimm(insn);
-            reg[insn.i.rd] = pc_p4;
-            break;
-        }
-        case OP_JALR: {
-            pc_n = (reg[insn.i.rs1] + signext_iimm(insn)) & ~1;
-            reg[insn.i.rd] = pc_p4;
-            break;
-        }
-        case OP_BRANCH: {
-            u32 target = pc + signext_bimm(insn);
-            u32 rs1 = reg[insn.b.rs1];
-            u32 rs2 = reg[insn.b.rs2];
-            i8 take;
-            switch (insn.b.funct3) {
-            default:            __Trap_and_print("unknown branch funct3");
-            case FUNCT3_BEQ:    take = rs1 == rs2;              break;
-            case FUNCT3_BNE:    take = rs1 != rs2;              break;
-            case FUNCT3_BLT:    take = ((i32)rs1) <  ((i32)rs2);break;
-            case FUNCT3_BGE:    take = ((i32)rs1) >= ((i32)rs2);break;
-            case FUNCT3_BLTU:   take = rs1 < rs2;               break;
-            case FUNCT3_BGEU:   take = rs1 >= rs2;              break;
-            }
-            pc_n = take ? target : pc_p4;
-            break;
-        }
-        case OP_LOAD: {
-            u32 addr = reg[insn.i.rs1] + signext_iimm(insn);
-            __Assert((insn.i.funct3 & 0b11) != 0b11);
-            u32 size = 1u << (insn.i.funct3 & 0b11);            // LB/LBU 1, LH/LHU 2, LW 4
-            __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
-            u32 v = 0;
-            memcpy(&v, memB + addr, size);                      // little-endian host
-
-            switch (insn.i.funct3) {
-            default:            __Trap_and_print("unknown load funct3");
-            case FUNCT3_LB:     v = (u32)(i8)v; break;
-            case FUNCT3_LH:     v = (u32)(i16)v;break;
-            case FUNCT3_LW:                     break;
-            case FUNCT3_LBU:                    break;
-            case FUNCT3_LHU:                    break;
-            }
-            reg[insn.i.rd] = v;
-            break;
-        }
-        case OP_STORE: {
-            u32 v = reg[insn.s.rs2];
-            u32 addr = reg[insn.s.rs1] + signext_simm(insn);
-            __Assert(insn.s.funct3 <= FUNCT3_SW);
-            u32 size = 1u << insn.s.funct3;                     // SB 1, SH 2, SW 4
-            __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
-            memcpy(memB + addr, &v, size);
-            break;
-        }
-        case OP_IMM: {
-            u32 imm = signext_iimm(insn);
-            u32 rs1 = reg[insn.i.rs1];
-            u32 shamt = (insn.raw >> 20) & 0b11111;
-            u32 v;
-            switch (insn.i.funct3) {
-            default:            __Trap_and_print("unknown imm funct3");
-            case FUNCT3_ADDI: v = rs1 + imm;                break;
-            case FUNCT3_SLTI: v = ((i32)rs1) < ((i32)imm);  break;
-            case FUNCT3_SLTIU:v = rs1 < imm;                break;
-            case FUNCT3_XORI: v = rs1 ^ imm;                break;
-            case FUNCT3_ORI:  v = rs1 | imm;                break;
-            case FUNCT3_ANDI: v = rs1 & imm;                break;
-            case FUNCT3_SLLI: v = rs1 << shamt;             break;
-            case FUNCT3_SRLI_OR_SRAI:
-                v = qry(insn, 30)
-            ?   ((i32)rs1)  >> shamt    // SRAI
-            :   rs1         >> shamt;   // SRLI
-                break;
-            }
-            reg[insn.i.rd] = v;
-            break;
-        }
-        case OP_R: {
-            u32 rs1 = reg[insn.r.rs1];
-            u32 rs2 = reg[insn.r.rs2];
-            u32 shamt = rs2 & 0b11111;
-            u32 v;
-            switch (insn.r.funct7) {
-            default:
-                __Trap_and_print("unknown OP funct7");
-                break;
-            case 0x00:
-            case 0x20:
-                switch (insn.r.funct3) {
-                case FUNCT3_ADD_OR_SUB: v = qry(insn, 30) ? rs1 - rs2 : rs1 + rs2;                  break;
-                case FUNCT3_SLL:        v = rs1 << shamt;                                           break;
-                case FUNCT3_SLT:        v = (i32)rs1 < (i32)rs2;                                    break;
-                case FUNCT3_SLTU:       v = rs1 < rs2;                                              break;
-                case FUNCT3_XOR:        v = rs1 ^ rs2;                                              break;
-                case FUNCT3_SRL_OR_SRA: v = qry(insn, 30) ? (u32)((i32)rs1 >> shamt) : rs1 >> shamt;break;
-                case FUNCT3_OR:         v = rs1 | rs2;                                              break;
-                case FUNCT3_AND:        v = rs1 & rs2;                                              break;
-                }
-                break;
-            case 0x01:                          // M extension
-                switch (insn.r.funct3) {
-                default:            __Trap_and_print("div/rem not supported");                      break;
-                case FUNCT3_MUL:    v = rs1 * rs2;                                                  break; // 000
-                case FUNCT3_MULH:   v = (u32)((u64)((i64)(i32)rs1 * (i64)(i32)rs2) >> 32);          break; // 001
-                case FUNCT3_MULHSU: v = (u32)((u64)((i64)(i32)rs1 * (i64)rs2) >> 32);               break; // 010
-                case FUNCT3_MULHU:  v = (u32)(((u64)rs1 * rs2) >> 32);                              break; // 011
-                }
-                break;
-            }
-            reg[insn.r.rd] = v;
-            break;
-        }
-        case OP_FENCE:
-            __Trap_and_print("todo: OP_FENCE");
-            break;
-        case OP_SYSTEM:
-            if (insn.raw == WFI)    halt = 1;
-            else                    __Trap_and_print("unknown SYSTEM insn");
-            // Note: we ignore CSRRW, CSRRS, CSRRC. Although default p3 decode handles these, they don't do anything.
-            break;
-        }
-
-        reg[0] = 0;
-        pc = pc_n;
-
-        if (halt)
-            break;
+    const u64 bimodal_pc_nbits = 10;
+    struct bimodal bimodal = {
+        .pc_nbits   = bimodal_pc_nbits ,
+        .pc_msk     = mask_from_nbits(bimodal_pc_nbits)
+    };
+    {
+        __Assert(bimodal.pc_nbits <= PC_NBITS);
+        u64 nentries    = 1 << (max(bimodal.pc_nbits, LOG2_NSCS_PER_U64)-LOG2_NSCS_PER_U64);
+        bimodal.scs     = arena_push_array(persist, bimodal.scs, nentries);
+        for (u64 i = 0; i < nentries; ++i)
+            bimodal.scs[i] = U64_WIN_DEFAULT;
+        bimodal.nflushes= 0;
     }
 
-    printf("yo! %llu\n", ninsns);
+    struct gshare gshare_classic= gshare_init(persist, 10, 10);
+    struct gshare gshare_fold   = gshare_init(persist, 10, 32);
 
-    // do {
+    u64 nbranches_left      = hist.nbranches;
+    struct pc_target *addr  = hist.addrs;
+    struct branch_md *md    = hist.mds;
+    for (; nbranches_left--; ++addr, ++md) {
+        // for now, we assume perfect BTB (with predecoded branch_md's)
 
-    // } while (ninsns++ < MAX_NINSNS)
+        if (md->cond) {
+            always_take_nflushes  += !md->take;
+            always_ntake_nflushes += md->take;
 
+            pc_t pcw    = addr->pc >> 2;
+            { // bimodal
+                u64 idx = pcw & bimodal.pc_msk;
+                u8 sc   = sc_get(bimodal.scs, idx);
+                bimodal.nflushes += sc_take(sc) != md->take;
 
+                sc_update(bimodal.scs, idx, sc_next(sc, md->take));
+            }
 
-    // fread()
+            gshare_update(&gshare_classic,  pcw, ghr, md->take);
+            gshare_update(&gshare_fold,     pcw, ghr, md->take);
+
+            ghr = (ghr << 1) | (md->take & 1);
+        }
+    }
+
+    printf("ninsns: %llu, nbranches: %llu\n", cpu.ninsns, hist.nbranches);
+    printf("always_take:    %llu\n", always_take_nflushes);
+    printf("always_ntake:   %llu\n", always_ntake_nflushes);
+    printf("bimodal:        %llu\n", bimodal.nflushes);
+    printf("gshare_classic: %llu\n", gshare_classic.nflushes);
+    printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
 
 }
