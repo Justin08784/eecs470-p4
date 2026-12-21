@@ -20,6 +20,7 @@ that region (including overflow branches allocated in chained regions) compete f
 #define ARENA_IMPLEMENTATION
 #define DS_IMPLEMENTATION
 #include "ds.h"
+#include "tage_sc.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -801,9 +802,14 @@ int main(int argc, char **argv)
         bimodal.nflushes= 0;
     }
 
+    struct gshare gshare_classic= gshare_init(persist, 10, 10);
+    struct gshare gshare_fold   = gshare_init(persist, 10, 32);
+
     struct tage tage = {0};
     {
-        const u64 ncomponents   = 7;
+        // const u64 ncomponents   = 7;
+        // const u64 idx_nbits     = 10;
+        const u64 ncomponents   = 5;
         const u64 idx_nbits     = 10;
 
         tage.ncomponents    = ncomponents;
@@ -850,15 +856,22 @@ int main(int argc, char **argv)
         tage._cand= arena_push_array(persist, tage._cand,   ntagged_components);
     }
 
-
-    struct gshare gshare_classic= gshare_init(persist, 10, 10);
-    struct gshare gshare_fold   = gshare_init(persist, 10, 32);
+    struct tage_sc tage_sc = tage_sc_init(persist, 3); // logscale 0..4; 3 = cookbook default
 
     u64 nbranches_left      = hist.nbranches;
     struct pc_target *addr  = hist.addrs;
     struct branch_md *md    = hist.mds;
     for (; nbranches_left--; ++addr, ++md) {
         // for now, we assume perfect BTB (with predecoded branch_md's)
+
+        { // tage_sc
+            u64 pcw_sc      = addr->pc >> 2;
+            u64 targetw_sc  = addr->target >> 2;
+            u8  brtype      = (md->jalr ? 2 : 0) + md->cond;    // bit 1: JALR, bit 0: conditional
+            if (md->cond)   tage_sc_update(&tage_sc, pcw_sc, targetw_sc, brtype, md->take);
+            else            tage_sc_track_other(&tage_sc, pcw_sc, targetw_sc, brtype);
+        }
+
 
         if (md->cond) {
             always_take_nflushes  += !md->take;
@@ -873,10 +886,10 @@ int main(int argc, char **argv)
                 sc_update(bimodal.scs, idx, sc_next(sc, md->take));
             }
 
-            tage_update(&tage, pcw, ghr, phr, md->take);
-
             gshare_update(&gshare_classic,  pcw, ghr, md->take);
             gshare_update(&gshare_fold,     pcw, ghr, md->take);
+
+            tage_update(&tage, pcw, ghr, phr, md->take);
 
             ghr = (ghr << 1) | (md->take & 1);
             phr = (phr << 1) | ((addr->pc >> 2) & 1);
@@ -890,5 +903,6 @@ int main(int argc, char **argv)
     printf("gshare_classic: %llu\n", gshare_classic.nflushes);
     printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
     printf("tage:           %llu\n", tage.nflushes);
+    printf("tage_sc:        %llu (%llu bits)\n", tage_sc.nflushes, tage_sc_storage_bits(&tage_sc));
 
 }
