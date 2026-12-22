@@ -40,20 +40,19 @@ It can be memory unit model instead too, with SQ/LQ, non-blockingness, prefetchi
 
 #define BIN_NBYTES      0x10000 // 65536 B
 #define BIN_NWORDS      (waddr_from_baddr(BIN_NBYTES))
-_Static_assert(BIN_NBYTES && !(BIN_NBYTES & 0b111)); // non-zero and double-word aligned
-#define MAX_ADDR        (BIN_NBYTES-1)
-// #define BIN_NDW         dwaddr_from_baddr(BIN_NBYTES)
+_Static_assert(BIN_NBYTES && is_pow2(BIN_NBYTES) && !(BIN_NBYTES & 0b111)); // non-zero, pow2, and double-word aligned
+_Static_assert(BIN_NWORDS); // non-zero
 #define NREGS           32
+#define PC_NBITS        (__builtin_ctzll(BIN_NBYTES))
+#define PCW_NBITS       (__builtin_ctzll(BIN_NWORDS))
 
-typedef u16 pc_t;       // byte address
-typedef u32 pc_overflow_t;   // byte address
-#define PC_NBITS        (8*sizeof(pc_t))
-#define PC_LOG2_NBITS   (__builtin_ctzll(PC_NBITS))
-#define MAX_PC_VALUE    ((u64) ((pc_t)(~0ull)))
-_Static_assert(is_pow2(PC_NBITS));
-_Static_assert(MAX_ADDR == MAX_PC_VALUE, "pc type either too big or too small bro");
-#undef MAX_ADDR
-_Static_assert(sizeof(pc_t) < sizeof(pc_overflow_t), "pc overflow type too small bro");
+typedef u16 pc_t;           // byte address
+typedef u32 pc_overflow_t;  // byte address
+#define PC_STORAGE_NBITS    (8*sizeof(pc_t))
+#define PC_STORAGE_MAX      ((u64) ((pc_t)(~0ull)))
+_Static_assert(!(PC_STORAGE_NBITS <  PC_NBITS),     "pc type too small bro");
+_Static_assert(!(PC_STORAGE_NBITS >= (2*PC_NBITS)), "pc type too big bro stop wasting memory");
+_Static_assert(sizeof(pc_t) < sizeof(pc_overflow_t),"pc overflow type too small bro");
 
 // #define mask_from_nbits(n)  ((1ull<<(n))-1)         // valid on [0, 63]
 // #define mask_from_nbits(n)  (~0ull >> (64 - (n)))   // valid on [1, 64]
@@ -240,36 +239,34 @@ struct cpu {
     u64 ninsns;
 };
 
-struct branch_md {
-    // static fields
-    u16 cond        : 1;
-    u16 jalr        : 1;
+struct branch_info {
+    pc_t pcw;       // instructions are word-aligned (in base risc-v)
+    pc_t targetw;   // ""
+
+    u8 take     : 1;
+    u8 cond     : 1;
+    u8 jalr     : 1;
+    u8 hint_ret : 1;
+    u8 hint_call: 1;
     // hints are from riscv-unprivileged manual, 2.5.1
     // both hints are active iff (is_rd && is_rs1 && !eq) --> pop, then push
-    u16 hint_ret    : 1;
-    u16 hint_call   : 1;
-
-    // dynamic outcome
-    u16 take        : 1;
 };
 
-struct status {
+// cpu info export
+struct insn_info {
     b8 is_branch;
-
-    struct {
-        pc_t pc, target;
-        struct branch_md md;
-    } branch;
+    struct branch_info branch_info;
 };
 
-void step(struct cpu *cpu, struct status *status)
+void step(struct cpu *cpu, struct insn_info *insn_info)
 {
-    #define is_link(reg) ((reg) == 1 || (reg) == 5)
+    #define is_link(reg)    ((reg) == 1 || (reg) == 5)
+    #define is_valid_pc(pc) (!((pc) & 0b11) && ((pc) < BIN_NBYTES)) // check word-aligned and within range
 
     u32 *reg= cpu->reg;
     u8 *mem = cpu->mem;
     struct insn insn = (struct insn){.raw = ((u32 *)mem)[waddr_from_baddr(cpu->pc)]};
-    status->is_branch = 0;
+    insn_info->is_branch = 0;
 
     const pc_overflow_t pc_p4 = cpu->pc + 4;
     pc_overflow_t pc_n = pc_p4;
@@ -283,10 +280,10 @@ void step(struct cpu *cpu, struct status *status)
         pc_n = cpu->pc + signext_jimm(insn);
         reg[rdi] = pc_p4;
 
-        status->is_branch = 1;
-        status->branch.pc       = cpu->pc;
-        status->branch.target   = pc_n;
-        status->branch.md = (struct branch_md){
+        insn_info->is_branch    = 1;
+        insn_info->branch_info  = (struct branch_info){
+            .pcw        = waddr_from_baddr(cpu->pc),
+            .targetw    = waddr_from_baddr(pc_n),
             .cond       = 0,
             .take       = 1,
             .jalr       = 0,
@@ -304,15 +301,15 @@ void step(struct cpu *cpu, struct status *status)
         b8 is_rdi   = is_link(rdi);
         b8 is_rs1i  = is_link(rs1i);
         b8 eq       = rdi == rs1i;
-        status->is_branch       = 1;
-        status->branch.pc       = cpu->pc;
-        status->branch.target   = pc_n;
-        status->branch.md = (struct branch_md){
+        insn_info->is_branch    = 1;
+        insn_info->branch_info  = (struct branch_info){
+            .pcw        = waddr_from_baddr(cpu->pc),
+            .targetw    = waddr_from_baddr(pc_n),
             .cond       = 0,
             .take       = 1,
             .jalr       = 1,
             .hint_ret   = (!is_rdi &&  is_rs1i) || (is_rdi && is_rs1i && !eq),
-            .hint_call  = (is_rdi  && !is_rs1i) || (is_rdi && is_rs1i),
+            .hint_call  = (is_rdi  && !is_rs1i) || (is_rdi && is_rs1i)
         };
         break;
     }
@@ -331,11 +328,12 @@ void step(struct cpu *cpu, struct status *status)
         case FUNCT3_BGEU:   take = rs1 >= rs2;              break;
         }
         pc_n = take ? target : pc_p4;
+        __Assert(is_valid_pc(target));
 
-        status->is_branch       = 1;
-        status->branch.pc       = cpu->pc;
-        status->branch.target   = target;
-        status->branch.md = (struct branch_md){
+        insn_info->is_branch    = 1;
+        insn_info->branch_info  = (struct branch_info){
+            .pcw    = waddr_from_baddr(cpu->pc),
+            .targetw= waddr_from_baddr(target),
             .cond   = 1,
             .take   = take
         };
@@ -438,20 +436,45 @@ void step(struct cpu *cpu, struct status *status)
     }
 
     reg[0] = 0;
-    __Assert(((pc_n & 0b11)) == 0 && (pc_n < BIN_NBYTES)); // check word-aligned and within range
+    __Assert(is_valid_pc(pc_n));
     cpu->pc = (pc_t)pc_n;
     ++cpu->ninsns;
 
     #undef is_link
+    #undef is_valid_pc
 }
 
-// last(_index) := (GH_LEN-1) % FH_LEN
-static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out)
-{
-    u64 rv = fhr ^ ((u64)shf_out << last);
-    rv = ((rv << 1) | (rv >> (fh_len - 1))) & mask_from_nbits(fh_len);  // rotate left by 1
-    return rv ^ (shf_in & 1);
-}
+
+struct region_btb {
+    // parameters
+    const u64 nsets; // must be power of 2
+    const u64 reg_nwords; // must be power of 2
+    const u64 nways; // per set (i.e. set associativity)
+    // @Note: we don't bother with tag skimping because PC addr is only 14 bits
+    // u64 cap_nbranches;
+    // u64 assoc;
+
+    // derived
+    u64 nset_bits;
+    u64 ntag_bits;
+    u64 nreg_bits;
+
+    // state
+    u64     *vlds;
+    u64     *nrus;  // not recently used
+    pc_t    *tags;  // full pcw's
+    // u32     *ages;
+    pc_t    *tgts;  // targets
+    u32     cur_age;
+
+    u64 stats[8];   // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
+};
+
+// void region_btb_update(struct btb *b, const struct branch_info *branch_info)
+// {
+
+// }
+
 
 // given array of u64 windows, each packing 32 2-bit elements,
 // 1. *_win_* := index of window containing element i
@@ -503,7 +526,7 @@ static inline void sc3_update(u64 *wins, u64 i, u8 sc_n)
 // saturating counters indexed by pc bits
 struct bimodal {
     // parameters
-    const u64 pc_nbits;
+    const u64 pcw_nbits;
 
     // state
     u64 *scs;
@@ -526,7 +549,7 @@ struct gshare {
 
 struct gshare gshare_init(struct arena *a, u64 fh_len, u64 gh_len)
 {
-    __Assert(fh_len <= PC_NBITS);
+    __Assert(fh_len <= max(PCW_NBITS, gh_len));
     __Assert(gh_len <= 64);
 
     struct gshare rv = {
@@ -543,6 +566,14 @@ struct gshare gshare_init(struct arena *a, u64 fh_len, u64 gh_len)
     rv.nflushes = 0;
 
     return rv;
+}
+
+// last(_index) := (GH_LEN-1) % FH_LEN
+static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out)
+{
+    u64 rv = fhr ^ ((u64)shf_out << last);
+    rv = ((rv << 1) | (rv >> (fh_len - 1))) & mask_from_nbits(fh_len);  // rotate left by 1
+    return rv ^ (shf_in & 1);
 }
 
 void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
@@ -771,12 +802,9 @@ int main(int argc, char **argv)
         __Assert(fread(cpu.mem, sizeof(*cpu.mem), BIN_NBYTES, bin_file) == BIN_NBYTES);
     }
 
-    struct pc_target {pc_t pc, target;};
-    struct arena *branch_mds_backing = arena_alloc(64*GB, 1*MB);
     struct branch_history {
         u64 nbranches;
-        struct pc_target *addrs;
-        struct branch_md *mds;
+        struct branch_info *b_infos;
 
         // miscellaneous counters
         u64 ncond;
@@ -785,22 +813,20 @@ int main(int argc, char **argv)
         u64 nhint_call;
     } hist = {
         .nbranches  = 0,
-        .addrs      = arena_align(persist,            __alignof__(*hist.addrs)),
-        .mds        = arena_align(branch_mds_backing, __alignof__(*hist.mds))
+        .b_infos    = arena_align(persist, __alignof__(*hist.b_infos))
     };
 
-    for (struct status status; cpu.ninsns < max_ninsns && !cpu.halt;) {
-        step(&cpu, &status);
+    for (struct insn_info insn_info; cpu.ninsns < max_ninsns && !cpu.halt;) {
+        step(&cpu, &insn_info);
 
-        if (status.is_branch) {
-            *(struct pc_target *)arena_push_one(persist, hist.addrs)            = (struct pc_target){.pc=status.branch.pc, .target=status.branch.target};
-            *(struct branch_md *)arena_push_one(branch_mds_backing, hist.mds)   = status.branch.md;
+        if (insn_info.is_branch) {
+            *(struct branch_info *)arena_push_one(persist, hist.b_infos) = insn_info.branch_info;
             ++hist.nbranches;
 
-            hist.ncond      += status.branch.md.cond;
-            hist.njalr      += status.branch.md.jalr;
-            hist.nhint_ret  += status.branch.md.hint_ret;
-            hist.nhint_call += status.branch.md.hint_call;
+            hist.ncond      += insn_info.branch_info.cond;
+            hist.njalr      += insn_info.branch_info.jalr;
+            hist.nhint_ret  += insn_info.branch_info.hint_ret;
+            hist.nhint_call += insn_info.branch_info.hint_call;
         }
     }
 
@@ -821,10 +847,10 @@ int main(int argc, char **argv)
     u64 always_take_nflushes    = 0;
     u64 always_ntake_nflushes   = 0;
 
-    struct bimodal bimodal = {.pc_nbits=10};
+    struct bimodal bimodal = {.pcw_nbits=10};
     {
-        __Assert(bimodal.pc_nbits <= PC_NBITS);
-        u64 nwins   = 1 << (max(bimodal.pc_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
+        __Assert(bimodal.pcw_nbits <= PCW_NBITS);
+        u64 nwins   = 1 << (max(bimodal.pcw_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
         bimodal.scs = arena_push_array(persist, bimodal.scs, nwins);
         for (u64 i = 0; i < nwins; ++i)
             bimodal.scs[i] = U64_SC_WIN_DEFAULT;
@@ -846,7 +872,7 @@ int main(int argc, char **argv)
         tage.path_nbits     = 16;
         tage.u_reset_period = 1 << 18;
         __Assert(tage.ncomponents > 1);
-        __Assert(tage.idx_nbits <= PC_NBITS);
+        __Assert(tage.idx_nbits <= PCW_NBITS);
 
         const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
         const u64 ntagged_components    = ncomponents-1;
@@ -924,8 +950,8 @@ int main(int argc, char **argv)
         __Assert(is_pow2(nsets));
         const u64 nset_bits = __builtin_ctzll(nsets);
         btb.nset_bits = nset_bits;
-        __Assert(nset_bits <= PC_NBITS);
-        const u64 ntag_bits = PC_NBITS - nset_bits;
+        __Assert(nset_bits <= PCW_NBITS);
+        const u64 ntag_bits = PCW_NBITS - nset_bits;
         btb.ntag_bits = ntag_bits;
         // printf("garbage: %u\n", ;
 
@@ -943,11 +969,10 @@ int main(int argc, char **argv)
 
     // struct ftb {u8 todo;};
 
-    struct pc_target *addr  = hist.addrs;
-    struct branch_md *md    = hist.mds;
-    for (u64 nbranches_left = hist.nbranches; nbranches_left--; ++addr, ++md) {
-        pc_t pcw    = waddr_from_baddr(addr->pc);
-        pc_t tgtw   = waddr_from_baddr(addr->target);
+    for (u64 i = 0; i < hist.nbranches; ++i) {
+        const struct branch_info *b_info = &hist.b_infos[i];
+        const pc_t pcw  = b_info->pcw;
+        const pc_t tgtw = b_info->targetw;
 
         // target predictors: for now, we assume perfect direction prediction
         {
@@ -993,14 +1018,14 @@ int main(int argc, char **argv)
             }
 
             // assume perfect RAS (need hit in BTB to determine if branch is a return)
-            const b8 match  = hit && (md->hint_ret || tgtw == btb.tgts[set_off + hit_way]);
-            ++btb.stats[md->take<<2 | hit<<1 | match];
+            const b8 match  = hit && (b_info->hint_ret || tgtw == btb.tgts[set_off + hit_way]);
+            ++btb.stats[b_info->take<<2 | hit<<1 | match];
 
-            if (!hit && md->take) // allocate only on take
+            if (!hit && b_info->take) // allocate only on take
                 // hit_way = any_nvld ? nvld_way : lru_way;
                 hit_way = any_nvld ? nvld_way : nru_way;
             
-            if (hit || md->take) {
+            if (hit || b_info->take) {
                 const u64 flat_hit_way = set_off + hit_way;
                 btb.vlds[set] |= 1ull << hit_way;
                 btb.nrus[set] |= 1ull << hit_way;
@@ -1017,36 +1042,36 @@ int main(int argc, char **argv)
             }
         }
 
-        // direction predictors: for now, we assume perfect target prediction/BTB (with predecoded branch_md's)
-        if (md->cond) {
-            always_take_nflushes  += !md->take;
-            always_ntake_nflushes += md->take;
+        // direction predictors: for now, we assume perfect target prediction/BTB (with predecoded _b_info's)
+        if (b_info->cond) {
+            always_take_nflushes  += !b_info->take;
+            always_ntake_nflushes += b_info->take;
 
             { // bimodal
-                u64 idx = pcw & mask_from_nbits(bimodal.pc_nbits);
+                u64 idx = pcw & mask_from_nbits(bimodal.pcw_nbits);
                 u8 sc   = sc_get(bimodal.scs, idx);
-                bimodal.nflushes += sc_take(sc) != md->take;
+                bimodal.nflushes += sc_take(sc) != b_info->take;
 
-                sc_update(bimodal.scs, idx, sc_next(sc, md->take));
+                sc_update(bimodal.scs, idx, sc_next(sc, b_info->take));
             }
 
-            gshare_update(&gshare_classic,  pcw, ghr, md->take);
-            gshare_update(&gshare_fold,     pcw, ghr, md->take);
+            gshare_update(&gshare_classic,  pcw, ghr, b_info->take);
+            gshare_update(&gshare_fold,     pcw, ghr, b_info->take);
 
-            tage_update(&tage, pcw, ghr, phr, md->take);
+            tage_update(&tage, pcw, ghr, phr, b_info->take);
 
-            ghr = (ghr << 1) | md->take;
+            ghr = (ghr << 1) | b_info->take;
             phr = (phr << 1) | (pcw & 1);
         }
 
-        if (md->take && !bitvector_qry(branches_seen, pcw)) {
+        if (b_info->take && !bitvector_qry(branches_seen, pcw)) {
             bitvector_set(branches_seen, pcw);
             ++ncold_target_misses;
         }
 
-        { // tage_sc (it has its own history tracking; independent of the shared ghr/phr)
-            u8  brtype      = (md->jalr ? 2 : 0) + md->cond;    // bit 1: JALR, bit 0: conditional
-            if (md->cond)   tage_sc_update(&tage_sc, pcw, tgtw, brtype, md->take);
+        { // tage_sc (it has its own history tracking independent of the shared ghr/phr)
+            u8  brtype      = (b_info->jalr ? 2 : 0) + b_info->cond;    // bit 1: JALR, bit 0: conditional
+            if (b_info->cond)   tage_sc_update(&tage_sc, pcw, tgtw, brtype, b_info->take);
             else            tage_sc_track_other(&tage_sc, pcw, tgtw, brtype);
         }
     }
