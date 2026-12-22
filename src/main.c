@@ -8,7 +8,10 @@
 if so how to support this? (e.g. add branch only when it is taken the first time or something)
 BTB track "strong" bias for conditional branches?
 - implement region-based BTB: prefer AMD's multi-region allocation design <with 2 branch slots per 64B region> over
-Samsung's overflow design... unsure (review Claude convo "Locating EECS 470 Verilog library")
+Samsung's overflow design... unsure (review Claude convo "Locating EECS 470 Verilog library"). An rBTB with region_size = 1 word
+reduces to an iBTB.
+- implement (u)FTB
+- implement optimizations from "Branch Target Buffer Organizations", e.g. "pulling targets into predecessor blocks"
 - Claude asserted that the direction predictor's organization (review Claude convo "Locating EECS 470 Verilog library")
 need not be tied to that of the BTB (e.g. if BTB is region-based, the direction predictor entry could be a different
 granularity than a region.) Vaguely remember that the direction predictor can be indexed by region, and all branches in
@@ -19,6 +22,7 @@ that region (including overflow branches allocated in chained regions) compete f
 - For cache, we can assume the rest of the core has perfect throughput, and we batch stores/loads in their respective cycle windows
 (of superscalar width). Then do cycle level simulation on the cache.
 It can be memory unit model instead too, with SQ/LQ, non-blockingness, prefetching, main memory, both cache types
+- Implement NRU <and other cheaper aging policies> BTB (and compare against LRU BTB)
 */
 
 #define ARENA_IMPLEMENTATION
@@ -51,7 +55,10 @@ _Static_assert(MAX_ADDR == MAX_PC_VALUE, "pc type either too big or too small br
 #undef MAX_ADDR
 _Static_assert(sizeof(pc_t) < sizeof(pc_overflow_t), "pc overflow type too small bro");
 
-#define mask_from_nbits(n) ((1ull<<(n))-1)
+// #define mask_from_nbits(n)  ((1ull<<(n))-1)         // valid on [0, 63]
+// #define mask_from_nbits(n)  (~0ull >> (64 - (n)))   // valid on [1, 64]
+// #define mask_from_nbits_full(n)  ((n) == 0 ? 0ull : mask_from_nbits((n)))  // valid on full range: [0, 64]
+#define mask_from_nbits(n)  (-(u64)((n) != 0) >> (-(n) & 63))  // valid on full range: [0, 64]
 
 // Bit-fields are listed LSB first: GCC and Clang allocate them from bit 0 on
 // little-endian targets, the reverse of a SystemVerilog packed struct.
@@ -895,16 +902,17 @@ int main(int argc, char **argv)
 
         // state
         u64     *vlds;
-        pc_t    *tags; // full pcw's
+        u64     *nrus;  // not recently used
+        pc_t    *tags;  // full pcw's
         u32     *ages;
-        pc_t    *tgts; // targets
+        pc_t    *tgts;  // targets
         u32     cur_age;
 
-        u64 stats[8];       // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
+        u64 stats[8];   // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
     };
 
-    struct btb btb = {.nsets=64, .nways=4};
-    // struct btb btb = {.nsets=8, .nways=4};
+    // struct btb btb = {.nsets=64, .nways=4};
+    struct btb btb = {.nsets=8, .nways=4};
     // struct btb btb = {.nsets=4, .nways=2};
 
     // struct btb btb = {.nsets=2, .nways=2};
@@ -922,7 +930,9 @@ int main(int argc, char **argv)
         // printf("garbage: %u\n", ;
 
         const u64 nels = nsets * nways;
-        btb.vlds= bitvector_push(persist, div_rup(nels, 64));
+        __Assert(nways > 0 && nways <= 64);
+        btb.vlds= arena_push_array(persist, ((u64 *)NULL), nsets);
+        btb.nrus= arena_push_array(persist, ((u64 *)NULL), nsets);
         btb.tags= arena_push_array(persist, btb.tags, nels);
         btb.ages= arena_push_array(persist, btb.ages, nels);
         btb.tgts= arena_push_array(persist, btb.tgts, nels);
@@ -949,33 +959,37 @@ int main(int argc, char **argv)
             const pc_t set = pcw & mask_from_nbits(btb.nset_bits);
             const pc_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
             const u64 set_off = set * btb.nways;
+            const u64 way_mask = mask_from_nbits(btb.nways);
 
             b8  hit = 0;
             u64 hit_way;
             b8  any_nvld = 0;
-            u64 nvld_way;
-            u32 oldest_age = UINT32_MAX;
-            u64 oldest_way; // consulted only when !any_nvld
-            for (u64 w = 0; w < btb.nways; ++w) {
-                const u64 flat_w = set_off + w;
-                b8   way_vld = bitvector_qry(btb.vlds, flat_w);
-                pc_t way_tag = btb.tags[flat_w];
-                u32  way_age = btb.ages[flat_w];
+            u64 nvld_way;// consulted only when any_nvld
+            u64 lru_way; // ""
+            u64 nru_way; // ""
+            {
+                const u64 set_vlds = btb.vlds[set];
+                const u64 set_nvlds = (~set_vlds) & way_mask;
+                any_nvld = !!set_nvlds;
+                nvld_way = __builtin_ctzll(set_nvlds);
 
-                if (!way_vld) {
-                    any_nvld = 1;
-                    nvld_way = w;
-                }
-                
-                if (way_age < oldest_age) {
-                    oldest_age = way_age;
-                    oldest_way = w;
+                u32 lru_age_so_far = UINT32_MAX;
+                for (u64 w = 0; w < btb.nways; ++w) {
+                    const u64 flat_w = set_off + w;
+                    const u64 way_age= btb.ages[flat_w];
+                    if (way_age < lru_age_so_far) {
+                        lru_age_so_far = way_age;
+                        lru_way = w;
+                    }
+
+                    if (((set_vlds >> w) & 1) && (btb.tags[flat_w] == tag)) {
+                        hit     = 1;
+                        hit_way = w;
+                    }
                 }
 
-                if (way_vld && (way_tag == tag)) {
-                    hit     = 1;
-                    hit_way = w;
-                }
+                // with 1 way, its bit is always set after the first fill, so there is no 0 bit to find
+                nru_way = btb.nways == 1 ? 0 : __builtin_ctzll((~btb.nrus[set]) & way_mask);
             }
 
             // assume perfect RAS (need hit in BTB to determine if branch is a return)
@@ -983,12 +997,21 @@ int main(int argc, char **argv)
             ++btb.stats[md->take<<2 | hit<<1 | match];
 
             if (!hit && md->take) // allocate only on take
-                hit_way = any_nvld ? nvld_way : oldest_way;
+                // hit_way = any_nvld ? nvld_way : lru_way;
+                hit_way = any_nvld ? nvld_way : nru_way;
             
             if (hit || md->take) {
                 const u64 flat_hit_way = set_off + hit_way;
-                bitvector_set(btb.vlds, flat_hit_way);
+                btb.vlds[set] |= 1ull << hit_way;
+                btb.nrus[set] |= 1ull << hit_way;
+                if (btb.nrus[set] == way_mask)
+                    btb.nrus[set] = 1ull << hit_way;
+
                 btb.tags[flat_hit_way] = tag;
+                __Assert(btb.cur_age < UINT32_MAX);
+                    // @Todo: age counter breaks when it overflows (after around 4 billion accesses), so we must
+                    // invalidate the cache (the ensuing compulsory misses will be a negligible proportion) but traces
+                    // are too short to warrant this measure
                 btb.ages[flat_hit_way] = btb.cur_age++;
                 btb.tgts[flat_hit_way] = tgtw;
             }
