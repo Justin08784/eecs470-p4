@@ -19,7 +19,6 @@
 
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 #define TSC_NHIST               14      // logical tagged tables
 #define TSC_NNHIST              18      // length of the geometric series the 14 lengths are picked from
@@ -256,7 +255,6 @@ struct tage_sc tage_sc_init(struct arena *a, i32 logscale)
     for (i32 i = 1; i <= 8; ++i) {
         u64 n = (u64)TSC_ASSOC << (t.LOGG + (i <= 6));
         t.gtable[i] = arena_push_array(a, t.gtable[i], n);
-        memset(t.gtable[i], 0, n * sizeof(*t.gtable[i]));
     }
     for (i32 i = 9; i <= TSC_NHIST; ++i)
         t.gtable[i] = t.gtable[i - 8];
@@ -274,10 +272,8 @@ struct tage_sc tage_sc_init(struct arena *a, i32 logscale)
 
     u64 ns = 1ull << t.LOGBIAS;
     i8 **sc_tables[] = {&t.BiasPC, &t.BiasPCLMAP, &t.IBIAS, &t.IIBIAS, &t.BBIAS, &t.FBIAS};
-    for (u64 k = 0; k < sizeof(sc_tables) / sizeof(*sc_tables); ++k) {
+    for (u64 k = 0; k < sizeof(sc_tables) / sizeof(*sc_tables); ++k)
         *sc_tables[k] = arena_push_array(a, *sc_tables[k], ns);
-        memset(*sc_tables[k], 0, ns);
-    }
     for (u64 j = 0; j + 1 < ns; ++j) {      // as in the original, the last entry is left at 0
         if (!(j & 1)) {
             t.BBIAS[j]  = -1;

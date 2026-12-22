@@ -15,6 +15,10 @@ granularity than a region.) Vaguely remember that the direction predictor can be
 that region (including overflow branches allocated in chained regions) compete for fixed DP slots in the entry... unsure
 - #define link GH_LEN (avoid 64 magic number); support longer GH (e.g. 128 bits)?
 - we can factor out bimodal/sc_table for gshare and tage (but I don't like unused nflushes field etc.)
+
+- For cache, we can assume the rest of the core has perfect throughput, and we batch stores/loads in their respective cycle windows
+(of superscalar width). Then do cycle level simulation on the cache.
+It can be memory unit model instead too, with SQ/LQ, non-blockingness, prefetching, main memory, both cache types
 */
 
 #define ARENA_IMPLEMENTATION
@@ -31,6 +35,7 @@ that region (including overflow branches allocated in chained regions) compete f
 // #define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
 
 #define BIN_NBYTES      0x10000 // 65536 B
+#define BIN_NWORDS      (waddr_from_baddr(BIN_NBYTES))
 _Static_assert(BIN_NBYTES && !(BIN_NBYTES & 0b111)); // non-zero and double-word aligned
 #define MAX_ADDR        (BIN_NBYTES-1)
 // #define BIN_NDW         dwaddr_from_baddr(BIN_NBYTES)
@@ -39,8 +44,11 @@ _Static_assert(BIN_NBYTES && !(BIN_NBYTES & 0b111)); // non-zero and double-word
 typedef u16 pc_t;       // byte address
 typedef u32 pc_overflow_t;   // byte address
 #define PC_NBITS        (8*sizeof(pc_t))
+#define PC_LOG2_NBITS   (__builtin_ctzll(PC_NBITS))
 #define MAX_PC_VALUE    ((u64) ((pc_t)(~0ull)))
+_Static_assert(is_pow2(PC_NBITS));
 _Static_assert(MAX_ADDR == MAX_PC_VALUE, "pc type either too big or too small bro");
+#undef MAX_ADDR
 _Static_assert(sizeof(pc_t) < sizeof(pc_overflow_t), "pc overflow type too small bro");
 
 #define mask_from_nbits(n) ((1ull<<(n))-1)
@@ -226,16 +234,16 @@ struct cpu {
 };
 
 struct branch_md {
+    // static fields
     u16 cond        : 1;
-    u16 take        : 1;
     u16 jalr        : 1;
-    u16 rd          : 5;
-    u16 rs1         : 5;
-
     // hints are from riscv-unprivileged manual, 2.5.1
     // both hints are active iff (is_rd && is_rs1 && !eq) --> pop, then push
     u16 hint_ret    : 1;
     u16 hint_call   : 1;
+
+    // dynamic outcome
+    u16 take        : 1;
 };
 
 struct status {
@@ -275,7 +283,6 @@ void step(struct cpu *cpu, struct status *status)
             .cond       = 0,
             .take       = 1,
             .jalr       = 0,
-            .rd         = rdi,
             .hint_call  = is_link(rdi)
         };
         break;
@@ -297,8 +304,6 @@ void step(struct cpu *cpu, struct status *status)
             .cond       = 0,
             .take       = 1,
             .jalr       = 1,
-            .rd         = rdi,
-            .rs1        = rs1i,
             .hint_ret   = (!is_rdi &&  is_rs1i) || (is_rdi && is_rs1i && !eq),
             .hint_call  = (is_rdi  && !is_rs1i) || (is_rdi && is_rs1i),
         };
@@ -325,8 +330,7 @@ void step(struct cpu *cpu, struct status *status)
         status->branch.target   = target;
         status->branch.md = (struct branch_md){
             .cond   = 1,
-            .take   = take,
-            .rs1    = insn.b.rs1
+            .take   = take
         };
         break;
     }
@@ -766,6 +770,12 @@ int main(int argc, char **argv)
         u64 nbranches;
         struct pc_target *addrs;
         struct branch_md *mds;
+
+        // miscellaneous counters
+        u64 ncond;
+        u64 njalr;
+        u64 nhint_ret;
+        u64 nhint_call;
     } hist = {
         .nbranches  = 0,
         .addrs      = arena_align(persist,            __alignof__(*hist.addrs)),
@@ -779,6 +789,11 @@ int main(int argc, char **argv)
             *(struct pc_target *)arena_push_one(persist, hist.addrs)            = (struct pc_target){.pc=status.branch.pc, .target=status.branch.target};
             *(struct branch_md *)arena_push_one(branch_mds_backing, hist.mds)   = status.branch.md;
             ++hist.nbranches;
+
+            hist.ncond      += status.branch.md.cond;
+            hist.njalr      += status.branch.md.jalr;
+            hist.nhint_ret  += status.branch.md.hint_ret;
+            hist.nhint_call += status.branch.md.hint_call;
         }
     }
 
@@ -786,11 +801,18 @@ int main(int argc, char **argv)
     //     printf("m[%8llx]: %x, %x\n", i, hist.addrs[i].pc, hist.addrs[i].target);
     // }
 
-    u64 always_take_nflushes    = 0;
-    u64 always_ntake_nflushes   = 0;
-
+    // global state
     u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
     u64 phr = 0; // path history register, word bits (pc[2]) of pcs of last 64 conditional branches
+    u64 *branches_seen = bitvector_push(persist, div_rup(BIN_NWORDS, 64)); // branches encountered in execution so far; bitvector indexed by word
+    u64 ncold_target_misses = 0;
+        // in a perfect target predictor, a taken branch
+        // 1. misses unavoidably on the first encounter
+        // 2. hits on each subsequent encounter
+
+    // direction predictors
+    u64 always_take_nflushes    = 0;
+    u64 always_ntake_nflushes   = 0;
 
     struct bimodal bimodal = {.pc_nbits=10};
     {
@@ -858,26 +880,125 @@ int main(int argc, char **argv)
 
     struct tage_sc tage_sc = tage_sc_init(persist, 3); // logscale 0..4; 3 = cookbook default
 
-    u64 nbranches_left      = hist.nbranches;
+    // target predictors
+    struct btb {
+        // parameters
+        const u64 nsets; // must be power of 2
+        const u64 nways; // per set (i.e. set associativity)
+        // @Note: we don't bother with tag skimping because PC addr is only 14 bits
+        // u64 cap_nbranches;
+        // u64 assoc;
+
+        // derived
+        u64 nset_bits;
+        u64 ntag_bits;
+
+        // state
+        u64     *vlds;
+        pc_t    *tags; // full pcw's
+        u32     *ages;
+        pc_t    *tgts; // targets
+        u32     cur_age;
+
+        u64 stats[8];       // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
+    };
+
+    struct btb btb = {.nsets=64, .nways=4};
+    // struct btb btb = {.nsets=8, .nways=4};
+    // struct btb btb = {.nsets=4, .nways=2};
+
+    // struct btb btb = {.nsets=2, .nways=2};
+    // struct btb btb = {.nsets=1, .nways=1};
+    {
+        const u64 nsets = btb.nsets;
+        const u64 nways = btb.nways;
+
+        __Assert(is_pow2(nsets));
+        const u64 nset_bits = __builtin_ctzll(nsets);
+        btb.nset_bits = nset_bits;
+        __Assert(nset_bits <= PC_NBITS);
+        const u64 ntag_bits = PC_NBITS - nset_bits;
+        btb.ntag_bits = ntag_bits;
+        // printf("garbage: %u\n", ;
+
+        const u64 nels = nsets * nways;
+        btb.vlds= bitvector_push(persist, div_rup(nels, 64));
+        btb.tags= arena_push_array(persist, btb.tags, nels);
+        btb.ages= arena_push_array(persist, btb.ages, nels);
+        btb.tgts= arena_push_array(persist, btb.tgts, nels);
+
+        btb.cur_age = 0;
+        memset(btb.stats, 0, sizeof(btb.stats));
+    }
+
+    // struct ftb {u8 todo;};
+
     struct pc_target *addr  = hist.addrs;
     struct branch_md *md    = hist.mds;
-    for (; nbranches_left--; ++addr, ++md) {
-        // for now, we assume perfect BTB (with predecoded branch_md's)
+    for (u64 nbranches_left = hist.nbranches; nbranches_left--; ++addr, ++md) {
+        pc_t pcw    = waddr_from_baddr(addr->pc);
+        pc_t tgtw   = waddr_from_baddr(addr->target);
 
-        { // tage_sc
-            u64 pcw_sc      = addr->pc >> 2;
-            u64 targetw_sc  = addr->target >> 2;
-            u8  brtype      = (md->jalr ? 2 : 0) + md->cond;    // bit 1: JALR, bit 0: conditional
-            if (md->cond)   tage_sc_update(&tage_sc, pcw_sc, targetw_sc, brtype, md->take);
-            else            tage_sc_track_other(&tage_sc, pcw_sc, targetw_sc, brtype);
+        // target predictors: for now, we assume perfect direction prediction
+        {
+            // take |  hit | tgt_match | classification
+            //  1       1        1           take        (good)
+            //  1       1        0           hit_wrong   (bad)
+            //  1       0        -           miss        (bad)
+            //  0       -        -           ntake_right (good)
+            const pc_t set = pcw & mask_from_nbits(btb.nset_bits);
+            const pc_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
+            const u64 set_off = set * btb.nways;
+
+            b8  hit = 0;
+            u64 hit_way;
+            b8  any_nvld = 0;
+            u64 nvld_way;
+            u32 oldest_age = UINT32_MAX;
+            u64 oldest_way; // consulted only when !any_nvld
+            for (u64 w = 0; w < btb.nways; ++w) {
+                const u64 flat_w = set_off + w;
+                b8   way_vld = bitvector_qry(btb.vlds, flat_w);
+                pc_t way_tag = btb.tags[flat_w];
+                u32  way_age = btb.ages[flat_w];
+
+                if (!way_vld) {
+                    any_nvld = 1;
+                    nvld_way = w;
+                }
+                
+                if (way_age < oldest_age) {
+                    oldest_age = way_age;
+                    oldest_way = w;
+                }
+
+                if (way_vld && (way_tag == tag)) {
+                    hit     = 1;
+                    hit_way = w;
+                }
+            }
+
+            // assume perfect RAS (need hit in BTB to determine if branch is a return)
+            const b8 match  = hit && (md->hint_ret || tgtw == btb.tgts[set_off + hit_way]);
+            ++btb.stats[md->take<<2 | hit<<1 | match];
+
+            if (!hit && md->take) // allocate only on take
+                hit_way = any_nvld ? nvld_way : oldest_way;
+            
+            if (hit || md->take) {
+                const u64 flat_hit_way = set_off + hit_way;
+                bitvector_set(btb.vlds, flat_hit_way);
+                btb.tags[flat_hit_way] = tag;
+                btb.ages[flat_hit_way] = btb.cur_age++;
+                btb.tgts[flat_hit_way] = tgtw;
+            }
         }
 
-
+        // direction predictors: for now, we assume perfect target prediction/BTB (with predecoded branch_md's)
         if (md->cond) {
             always_take_nflushes  += !md->take;
             always_ntake_nflushes += md->take;
 
-            pc_t pcw    = addr->pc >> 2;
             { // bimodal
                 u64 idx = pcw & mask_from_nbits(bimodal.pc_nbits);
                 u8 sc   = sc_get(bimodal.scs, idx);
@@ -891,12 +1012,38 @@ int main(int argc, char **argv)
 
             tage_update(&tage, pcw, ghr, phr, md->take);
 
-            ghr = (ghr << 1) | (md->take & 1);
-            phr = (phr << 1) | ((addr->pc >> 2) & 1);
+            ghr = (ghr << 1) | md->take;
+            phr = (phr << 1) | (pcw & 1);
+        }
+
+        if (md->take && !bitvector_qry(branches_seen, pcw)) {
+            bitvector_set(branches_seen, pcw);
+            ++ncold_target_misses;
+        }
+
+        { // tage_sc (it has its own history tracking; independent of the shared ghr/phr)
+            u8  brtype      = (md->jalr ? 2 : 0) + md->cond;    // bit 1: JALR, bit 0: conditional
+            if (md->cond)   tage_sc_update(&tage_sc, pcw, tgtw, brtype, md->take);
+            else            tage_sc_track_other(&tage_sc, pcw, tgtw, brtype);
         }
     }
 
-    printf("ninsns: %llu, nbranches: %llu\n", cpu.ninsns, hist.nbranches);
+    printf("ninsns:     %8llu\n", cpu.ninsns);
+    printf("  branches: %8llu\n", hist.nbranches);
+    printf("    cond:   %8llu\n", hist.ncond);
+    printf("    uncond: %8llu\n", hist.nbranches-hist.ncond);
+    printf("      jalr: %8llu\n", hist.njalr);
+    printf("      ret:  %8llu\n", hist.nhint_ret);
+    printf("      call: %8llu\n", hist.nhint_call);
+    printf("\n");
+    const u64 btb_nbad  = btb.stats[0b110] + btb.stats[0b100] + btb.stats[0b101];
+    const u64 btb_ngood = hist.nbranches - btb_nbad;
+    const u64 btb_ntake = btb.stats[0b100] + btb.stats[0b110] + btb.stats[0b111]; // number taken, not not-taken
+    printf("btb:take_acc:      %.2lf%%\n", 100.0 * (f64)btb.stats[0b111] / (f64)btb_ntake);
+    printf("    good_rate:     %.2lf%%\n", 100.0 * ((f64)btb_ngood / (f64)hist.nbranches));
+    printf("    warm_take_acc: %.2lf%% (%llu cold misses excluded)\n", 100.0 * (f64)btb.stats[0b111] / ((f64)btb_ntake - ncold_target_misses), ncold_target_misses);
+    printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)hist.nbranches - ncold_target_misses)));
+    printf("\n");
     printf("always_take:    %llu\n", always_take_nflushes);
     printf("always_ntake:   %llu\n", always_ntake_nflushes);
     printf("bimodal:        %llu\n", bimodal.nflushes);
