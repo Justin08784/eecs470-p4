@@ -23,6 +23,12 @@ that region (including overflow branches allocated in chained regions) compete f
 (of superscalar width). Then do cycle level simulation on the cache.
 It can be memory unit model instead too, with SQ/LQ, non-blockingness, prefetching, main memory, both cache types
 - Implement NRU <and other cheaper aging policies> BTB (and compare against LRU BTB)
+
+
+Non-bullshit takes:
+- Block-indexed
+- N-block ahead-pipelining to rid of NLP (next-line predictor)
+https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
 */
 
 #define ARENA_IMPLEMENTATION
@@ -449,19 +455,20 @@ struct region_btb {
     // parameters
     const u64 nsets; // must be power of 2
     const u64 reg_nwords; // must be power of 2
+    const u64 nslots;// branch slots per region
     const u64 nways; // per set (i.e. set associativity)
     // @Note: we don't bother with tag skimping because PC addr is only 14 bits
     // u64 cap_nbranches;
     // u64 assoc;
 
     // derived
-    u64 nset_bits;
-    u64 ntag_bits;
-    u64 nreg_bits;
+    const u64 nset_bits;
+    const u64 ntag_bits;
+    const u64 nreg_bits;
 
     // state
     u64     *vlds;
-    u64     *nrus;  // not recently used
+    u64     *rus;   // recently used (used to implement NRU)
     pc_t    *tags;  // full pcw's
     // u32     *ages;
     pc_t    *tgts;  // targets
@@ -470,10 +477,110 @@ struct region_btb {
     u64 stats[8];   // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
 };
 
-// void region_btb_update(struct btb *b, const struct branch_info *branch_info)
-// {
+struct region_btb region_btb_init(u64 nsets, u64 reg_nwords, u64 nslots, u64 nways)
+{
+    const u64 nset_bits = __builtin_ctzll(nsets);
+    const u64 nreg_bits = __builtin_ctzll(reg_nwords);
+    const u64 ntag_bits = PCW_NBITS - (nset_bits + nreg_bits);
+    __Assert(is_pow2(nsets));
+    __Assert(is_pow2(reg_nwords));
+    __Assert((nset_bits + nreg_bits) <= PCW_NBITS);
+    __Assert(nways  > 0 && nways  <= 64);                   // vlds/rus are u64 bitmaps
+    __Assert(nslots > 0 && nslots <= reg_nwords);           // ur wasting slots bro
+    __Assert((nsets * reg_nwords * nways) <= BIN_NWORDS);   // ur wasting ways bro
 
-// }
+    // const u64 nset_bits = __builtin_ctzll(nsets);
+    // btb.nset_bits = nset_bits;
+    // __Assert(nset_bits <= PCW_NBITS);
+    // const u64 ntag_bits = PCW_NBITS - nset_bits;
+    // btb.ntag_bits = ntag_bits;
+    // printf("garbage: %u\n", ;
+
+    // set -> region -> slot
+    // const u64 nels = nsets * nways;
+    // __Assert(nways > 0 && nways <= 64);
+    // btb.vlds= arena_push_array(persist, ((u64 *)NULL), nsets);
+    // btb.rus = arena_push_array(persist, ((u64 *)NULL), nsets);
+    // btb.tags= arena_push_array(persist, btb.tags, nels);
+    // btb.tgts= arena_push_array(persist, btb.tgts, nels);
+
+    // btb.cur_age = 0;
+    // memset(btb.stats, 0, sizeof(btb.stats));
+
+}
+
+void region_btb_update(struct region_btb *btb, const struct branch_info *b_info)
+{
+    // const pc_t pcw  = b_info->pcw;
+    // const pc_t tgtw = b_info->targetw;
+
+    // // target predictors: for now, we assume perfect direction prediction
+    // // take |  hit | tgt_match | classification
+    // //  1       1        1           take        (good)
+    // //  1       1        0           hit_wrong   (bad)
+    // //  1       0        -           miss        (bad)
+    // //  0       -        -           ntake_right (good)
+    // const pc_t set = pcw & mask_from_nbits(btb.nset_bits);
+    // const pc_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
+    // const u64 set_off = set * btb.nways;
+    // const u64 way_mask = mask_from_nbits(btb.nways);
+
+    // b8  hit = 0;
+    // u64 hit_way;
+    // b8  any_nvld = 0;
+    // u64 nvld_way;// consulted only when any_nvld
+    // u64 lru_way; // ""
+    // u64 nru_way; // ""
+    // {
+    //     const u64 set_vlds = btb.vlds[set];
+    //     const u64 set_nvlds = (~set_vlds) & way_mask;
+    //     any_nvld = !!set_nvlds;
+    //     nvld_way = __builtin_ctzll(set_nvlds);
+
+    //     u32 lru_age_so_far = UINT32_MAX;
+    //     for (u64 w = 0; w < btb.nways; ++w) {
+    //         const u64 flat_w = set_off + w;
+    //         const u64 way_age= btb.ages[flat_w];
+    //         if (way_age < lru_age_so_far) {
+    //             lru_age_so_far = way_age;
+    //             lru_way = w;
+    //         }
+
+    //         if (((set_vlds >> w) & 1) && (btb.tags[flat_w] == tag)) {
+    //             hit     = 1;
+    //             hit_way = w;
+    //         }
+    //     }
+
+    //     // with 1 way, its bit is always set after the first fill, so there is no 0 bit to find
+    //     nru_way = btb.nways == 1 ? 0 : __builtin_ctzll((~btb.rus[set]) & way_mask);
+    // }
+
+    // // assume perfect RAS (need hit in BTB to determine if branch is a return)
+    // const b8 match  = hit && (b_info->hint_ret || tgtw == btb.tgts[set_off + hit_way]);
+    // ++btb.stats[b_info->take<<2 | hit<<1 | match];
+
+    // if (!hit && b_info->take) // allocate only on take
+    //     // hit_way = any_nvld ? nvld_way : lru_way;
+    //     hit_way = any_nvld ? nvld_way : nru_way;
+    
+    // if (hit || b_info->take) {
+    //     const u64 flat_hit_way = set_off + hit_way;
+    //     btb.vlds[set] |= 1ull << hit_way;
+    //     btb.rus[set] |= 1ull << hit_way;
+    //     if (btb.rus[set] == way_mask)
+    //         btb.rus[set] = 1ull << hit_way;
+
+    //     btb.tags[flat_hit_way] = tag;
+    //     __Assert(btb.cur_age < UINT32_MAX);
+    //         // @Todo: age counter breaks when it overflows (after around 4 billion accesses), so we must
+    //         // invalidate the cache (the ensuing compulsory misses will be a negligible proportion) but traces
+    //         // are too short to warrant this measure
+    //     btb.ages[flat_hit_way] = btb.cur_age++;
+    //     btb.tgts[flat_hit_way] = tgtw;
+    // }
+
+}
 
 
 // given array of u64 windows, each packing 32 2-bit elements,
@@ -486,6 +593,7 @@ struct region_btb {
 #define sc_take(sc)         (!!((sc) & 0b10))
 #define sc_next(sc, take)   ((take) ? ((sc) == 3 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
 #define U64_SC_WIN_DEFAULT  0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
+// #define U64_SC_WIN_DEFAULT  UINT64_MAX
 
 // 3-bit counters, each in a 4-bit slot: 16 per u64
 #define LOG2_NSC3s_PER_U64  4
@@ -928,7 +1036,7 @@ int main(int argc, char **argv)
 
         // state
         u64     *vlds;
-        u64     *nrus;  // not recently used
+        u64     *rus;   // recently used (used to implement NRU)
         pc_t    *tags;  // full pcw's
         u32     *ages;
         pc_t    *tgts;  // targets
@@ -958,7 +1066,7 @@ int main(int argc, char **argv)
         const u64 nels = nsets * nways;
         __Assert(nways > 0 && nways <= 64);
         btb.vlds= arena_push_array(persist, ((u64 *)NULL), nsets);
-        btb.nrus= arena_push_array(persist, ((u64 *)NULL), nsets);
+        btb.rus = arena_push_array(persist, ((u64 *)NULL), nsets);
         btb.tags= arena_push_array(persist, btb.tags, nels);
         btb.ages= arena_push_array(persist, btb.ages, nels);
         btb.tgts= arena_push_array(persist, btb.tgts, nels);
@@ -1014,7 +1122,7 @@ int main(int argc, char **argv)
                 }
 
                 // with 1 way, its bit is always set after the first fill, so there is no 0 bit to find
-                nru_way = btb.nways == 1 ? 0 : __builtin_ctzll((~btb.nrus[set]) & way_mask);
+                nru_way = btb.nways == 1 ? 0 : __builtin_ctzll((~btb.rus[set]) & way_mask);
             }
 
             // assume perfect RAS (need hit in BTB to determine if branch is a return)
@@ -1028,9 +1136,9 @@ int main(int argc, char **argv)
             if (hit || b_info->take) {
                 const u64 flat_hit_way = set_off + hit_way;
                 btb.vlds[set] |= 1ull << hit_way;
-                btb.nrus[set] |= 1ull << hit_way;
-                if (btb.nrus[set] == way_mask)
-                    btb.nrus[set] = 1ull << hit_way;
+                btb.rus[set] |= 1ull << hit_way;
+                if (btb.rus[set] == way_mask)
+                    btb.rus[set] = 1ull << hit_way;
 
                 btb.tags[flat_hit_way] = tag;
                 __Assert(btb.cur_age < UINT32_MAX);
@@ -1072,7 +1180,7 @@ int main(int argc, char **argv)
         { // tage_sc (it has its own history tracking independent of the shared ghr/phr)
             u8  brtype      = (b_info->jalr ? 2 : 0) + b_info->cond;    // bit 1: JALR, bit 0: conditional
             if (b_info->cond)   tage_sc_update(&tage_sc, pcw, tgtw, brtype, b_info->take);
-            else            tage_sc_track_other(&tage_sc, pcw, tgtw, brtype);
+            else                tage_sc_track_other(&tage_sc, pcw, tgtw, brtype);
         }
     }
 
@@ -1099,5 +1207,13 @@ int main(int argc, char **argv)
     printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
     printf("tage:           %llu\n", tage.nflushes);
     printf("tage_sc:        %llu (%llu bits)\n", tage_sc.nflushes, tage_sc_storage_bits(&tage_sc));
+
+    // printf("always_take:    %.2lf%%\n",             100.0*(f64)always_take_nflushes     / (f64)hist.ncond);
+    // printf("always_ntake:   %.2lf%%\n",             100.0*(f64)always_ntake_nflushes    / (f64)hist.ncond);
+    // printf("bimodal:        %.2lf%%\n",             100.0*(f64)bimodal.nflushes         / (f64)hist.ncond);
+    // printf("gshare_classic: %.2lf%%\n",             100.0*(f64)gshare_classic.nflushes  / (f64)hist.ncond);
+    // printf("gshare_fold:    %.2lf%%\n",             100.0*(f64)gshare_fold.nflushes     / (f64)hist.ncond);
+    // printf("tage:           %.2lf%%\n",             100.0*(f64)tage.nflushes            / (f64)hist.ncond);
+    // printf("tage_sc:        %.2lf%% (%llu bits)\n", 100.0*(f64)tage_sc.nflushes         / (f64)hist.ncond, tage_sc_storage_bits(&tage_sc));
 
 }
