@@ -40,6 +40,27 @@ https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#Pre
 #include <stdlib.h>
 #include <stdio.h>
 
+// experimental: assumptions
+#define static_assumption(name, cond)   \
+    enum { name = !!(cond) };           \
+    _Static_assert(name, #name ": " #cond)
+#define unchecked_assumption(name) enum {name = 1}
+
+// #define DEBUG
+#ifdef DEBUG
+// in case you want dynamic checking of the predicate
+#define relies_on(...) do {                                         \
+        const int conds_[] = {__VA_ARGS__};                         \
+        for (u64 i_ = 0; i_ < sizeof(conds_)/sizeof(*conds_); ++i_) \
+            __Assert(conds_[i_]);                                   \
+    } while (0)
+#else
+#define relies_on(...) ((void)sizeof((int[]){__VA_ARGS__}))
+#endif
+
+static_assumption(HOST_IS_LITTLE_ENDIAN, __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+static inline b8 mask_fits_u64(u64 nbits) {return nbits <= 64;}
+
 // #define DW_NBYTES       8       // double word (= u64)
 #define waddr_from_baddr(b)     ((b) >> 2) // word address from byte address
 // #define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
@@ -351,7 +372,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         u32 size = 1u << (insn.i.funct3 & 0b11);            // LB/LBU 1, LH/LHU 2, LW 4
         __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
         u32 v = 0;
-        memcpy(&v, mem + addr, size);                      // little-endian host
+        memcpy(&v, mem + addr, size); relies_on(HOST_IS_LITTLE_ENDIAN);
 
         switch (insn.i.funct3) {
         default:            __Trap_and_print("unknown load funct3");
@@ -370,7 +391,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         __Assert(insn.s.funct3 <= FUNCT3_SW);
         u32 size = 1u << insn.s.funct3;                     // SB 1, SH 2, SW 4
         __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
-        memcpy(mem + addr, &v, size);
+        memcpy(mem + addr, &v, size); relies_on(HOST_IS_LITTLE_ENDIAN);
         break;
     }
     case OP_IMM: {
@@ -723,8 +744,8 @@ struct tage {
     } t0; // bimodal predictor
 
     // tagged tage tables (T1, T2, ...); entry j of T_i is at (i-1)*(1<<idx_nbits) + j
-    struct tag_u        *base_tag_us;
-    u64                 *base_sc3s;     // element (i-1)*nsc3s_per_table + j
+    struct tag_u        *tag_us;
+    u64                 *sc3s;  // element (i-1)*nsc3s_per_table + j
     struct tage_tagged  *t1_etc;
 
     i8  use_alt_on_na;  // 4-bit signed counter: >= 0 means use altpred on newly allocated entries
@@ -736,10 +757,10 @@ struct tage {
     // scratch
     u64 *_idx;
     u64 *_tag;
-    u64 *_cand;
 };
 // global history ring (or u64 ghr for L_max <= 64) and phist stay shared, outside the tables
 
+#define XORSHIFT64_INITIAL 0x9E3779B97F4A7C15ull
 static inline u64 xorshift64(u64 *s)
 {
     u64 x = *s;
@@ -760,121 +781,192 @@ static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
     return ((A << bank) & mask_from_nbits(W)) + (A >> (W - bank));
 }
 
+struct tage tage_init(struct arena *a)
+{
+    struct tage tage = {0};
+    // const u64 ncomponents   = 7;
+    // const u64 idx_nbits     = 10;
+    const u64 ncomponents   = 5;
+    const u64 idx_nbits     = 10;
+
+    tage.ncomponents    = ncomponents;
+    tage.idx_nbits      = idx_nbits;
+    tage.path_nbits     = 16;
+    tage.u_reset_period = 1 << 18;
+    __Assert(tage.ncomponents > 1);
+    __Assert(mask_fits_u64(tage.ncomponents)); // establish assumption
+    __Assert(tage.idx_nbits <= PCW_NBITS);
+
+    const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
+    const u64 ntagged_components    = ncomponents-1;
+    __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
+    __Assert(tage.path_nbits <= 2*idx_nbits); // path_fold folds once
+
+    tage.t1_etc= arena_push_array(a, tage.t1_etc, ntagged_components);
+    tage.t0.scs= arena_push_array(a, tage.t0.scs, nsc_wins);
+    for (u64 i = 0; i < nsc_wins; ++i)
+        tage.t0.scs[i] = U64_SC_WIN_DEFAULT;
+
+    const u64 nentries_per_tc   = (1 << idx_nbits);
+    const u64 nsc3_wins_per_tc  = 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)-LOG2_NSC3s_PER_U64);
+        // @Note: 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)) is nentries_per_tc clamped up to a minimum
+        // of 16 so we allocate at least one u64
+    const u64 ntotal_entries    = nentries_per_tc*ntagged_components;
+    const u64 ntotal_sc3_wins   = nsc3_wins_per_tc*ntagged_components;
+    tage.tag_us = arena_push_array(a, tage.tag_us,  ntotal_entries); // zeroed
+    tage.sc3s   = arena_push_array(a, tage.sc3s,    ntotal_sc3_wins);
+    for (u64 i = 0; i < ntotal_sc3_wins; ++i)
+        tage.sc3s[i] = U64_SC3_WIN_DEFAULT;
+    for (u64 i = 0; i < ntagged_components; ++i) {
+        tage.t1_etc[i].L        = 1 << (i+1);
+        tage.t1_etc[i].tag_nbits= idx_nbits; // @Todo: this can be configurable per table/component
+        tage.t1_etc[i].fi       = 0;
+        tage.t1_etc[i].ft0      = 0;
+        tage.t1_etc[i].ft1      = 0;
+        __Assert(tage.t1_etc[i].tag_nbits >= 2 && tage.t1_etc[i].tag_nbits <= 14); // ft1 width >= 1; tag_u.tag is 14 bits
+    }
+    __Assert(tage.t1_etc[ntagged_components-1].L <= 64); // GH_LEN
+
+    tage.use_alt_on_na  = 8; // weakly prefer
+    tage.u_tick         = 0;
+    tage.rng            = XORSHIFT64_INITIAL;
+    tage.nflushes       = 0;
+
+    tage._idx = arena_push_array(a, tage._idx,    ntagged_components);
+    tage._tag = arena_push_array(a, tage._tag,    ntagged_components);
+    return tage;
+}
+
 // Predict, count the misprediction, then update (immediate update), following
 // Seznec & Michaud 2006, sections 3.2.1-3.2.4. ghr/phr are the histories *before* this branch.
 void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
 {
-    const u64 ntagged_components= t->ncomponents - 1;   // tagged tables T1..TN
+    #define SC3_WT 4
+    #define SC3_WN 3
+    // ci := component_index (0 base, t1 first tagged table, ...)
+    // tc := tagged component
+
+    const u64 ncomponents       = t->ncomponents;
+    const u64 ntagged_components= ncomponents - 1;  // tagged tables T1..TN
     const u64 idx_nbits         = t->idx_nbits;
-    const u64 nentries          = 1ull << idx_nbits;
-    const u64 nsc3s_per_table   = max(nentries, 1ull << LOG2_NSC3s_PER_U64);
-
-    u64 *idx = t->_idx;
-    u64 *tag = t->_tag;
-
-    #define tag_u(tagged_component_index)   (&t->base_tag_us[((tagged_component_index)-1)*nentries          + idx[(tagged_component_index)-1]])
-    #define sc3_idx(tagged_component_index) (                ((tagged_component_index)-1)*nsc3s_per_table   + idx[(tagged_component_index)-1])
+    const u64 nentries_per_tc   = 1ull << idx_nbits;
+    const u64 nsc3_wins_per_tc  = 1ull <<(max(idx_nbits, LOG2_NSC3s_PER_U64) - LOG2_NSC3s_PER_U64);
 
     // index and tag for every tagged table
-    for (u64 i = 1; i <= ntagged_components; ++i) {
-        struct tage_tagged *ti = &t->t1_etc[i-1];
-        u64 sh  = (idx_nbits > i ? idx_nbits - i : i - idx_nbits) + 1;
-        u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, i);
-        idx[i-1]= (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
-        tag[i-1]= (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
+    for (u64 ci = 1; ci < ncomponents; ++ci) {
+        struct tage_tagged *ti = &t->t1_etc[ci-1];
+        u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
+        u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, ci);
+        t->_idx[ci-1]= (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        t->_tag[ci-1]= (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
     }
 
-    // provider = longest hitting table, alt = next longest hitting table; 0 = bimodal base
-    u64 provider= 0;
-    u64 alt     = 0;
-    for (u64 i = ntagged_components; i >= 1; --i) {
-        if (tag_u(i)->tag != tag[i-1])
-            continue;
+    const u64 *idx = t->_idx;
+    const u64 *tag = t->_tag;
 
-        if (!provider) {
-            provider = i;
-        } else {
-            alt = i;
-            break;
-        }
-    }
+    // ci > 0
+    #define ti_tag_us(ci)   (&t->tag_us[((ci)-1)*nentries_per_tc])
+    #define ti_sc3s(ci)     (&t->sc3s  [((ci)-1)*nsc3_wins_per_tc])
 
-    u64 base_idx    = pcw & mask_from_nbits(idx_nbits);
-    u8  base_sc     = sc_get(t->t0.scs, base_idx);
-    b8  base_pred   = sc_take(base_sc);
-
-    u8  provider_ctr    = provider  ? sc3_get(t->base_sc3s, sc3_idx(provider))      : 0;
-    b8  provider_pred   = provider  ? sc3_take(provider_ctr)                        : base_pred;
-    b8  alt_pred        = alt       ? sc3_take(sc3_get(t->base_sc3s, sc3_idx(alt))) : base_pred;
-
-    // 3.2.4: newly allocated := u == 0 and weak counter
-    b8  newly_alloc = provider && tag_u(provider)->u == 0 && sc3_weak(provider_ctr);
-    b8  pred        = (newly_alloc && t->use_alt_on_na >= 0) ? alt_pred : provider_pred;
-    t->nflushes    += pred != take;
-
-    if (newly_alloc && provider_pred != alt_pred) {
-        if (alt_pred == take) {
-            if (t->use_alt_on_na < 7)
-                ++t->use_alt_on_na;
-        } else {
-            if (t->use_alt_on_na > -8)
-                --t->use_alt_on_na;
-        }
-    }
-
-    // 3.2.2: on a misprediction, allocate one entry in a table longer than the provider
-    if (pred != take && provider < ntagged_components) {
-        u64 *cand= t->_cand;
-        u64 ncand = 0;
-
-        for (u64 i = provider+1; i <= ntagged_components; ++i)
-            if (tag_u(i)->u == 0)
-                cand[ncand++] = i;
-
-        if (ncand == 0) {
-            // (A.2) no free entry: age every candidate instead
-            for (u64 i = provider+1; i <= ntagged_components; ++i)
-                --tag_u(i)->u;
-        } else {
-            // (B) each shorter candidate is twice as likely as the next: P(cand[r]) ∝ 2^(ncand-1-r)
-            u64 x = xorshift64(&t->rng) % ((1ull << ncand) - 1);
-            u64 r = 0;
-            u64 w = 1ull << (ncand - 1);
-            while (x >= w) {
-                x -= w;
-                w >>= 1;
-                ++r;
+    u64 provider_ci = 0;
+    u64 alt_ci      = 0;
+    for (u64 ci = t->ncomponents-1; ci >= 1; --ci) {
+        if (tag[ci-1] == ti_tag_us(ci)[idx[ci-1]].tag) {
+            // hit
+            if (provider_ci) {
+                alt_ci = ci;
+                break;
+            } else {
+                provider_ci = ci;
             }
-            u64 k = cand[r];
-
-            // (C) weak correct counter, u = 0
-            struct tag_u *e = tag_u(k);
-            e->tag  = tag[k-1];
-            e->u    = 0;
-            sc3_update(t->base_sc3s, sc3_idx(k), take ? 4 : 3);
         }
     }
 
-    // provider's prediction counter is always updated
-    if (provider)   sc3_update(t->base_sc3s,sc3_idx(provider), sc3_next(provider_ctr, take));
-    else            sc_update(t->t0.scs,    base_idx, sc_next(base_sc, take));
+    const u64 base_idx  = pcw & mask_from_nbits(idx_nbits);
+    const u8 base_sc    = sc_get(t->t0.scs, base_idx);
+    const b8 base_pred  = sc_take(base_sc);
 
-    // provider's u moves only when its prediction differs from altpred
-    if (provider && provider_pred != alt_pred) {
-        struct tag_u *e = tag_u(provider);
-        e->u = sc_next(e->u, provider_pred == take);
+    b8 provider_pred;
+    b8 is_provider_na; // na := newly allocated
+    if (provider_ci) {
+        const u8 provider_ctr   = sc3_get(ti_sc3s(provider_ci), idx[provider_ci-1]);
+        const u8 provider_u     = ti_tag_us(provider_ci)[idx[provider_ci-1]].u;
+        provider_pred = sc3_take(provider_ctr);
+        is_provider_na= (provider_u == 0) && ((provider_ctr == SC3_WT) || (provider_ctr == SC3_WN));
+
+        // update provider
+        sc3_update(ti_sc3s(provider_ci), idx[provider_ci-1], sc3_next(provider_ctr, take));
+    } else {
+        const u8 provider_sc    = base_sc;
+        provider_pred   = base_pred;
+        is_provider_na  = 0;
+
+        // update provider
+        sc_update(t->t0.scs, base_idx, sc_next(provider_sc, take));
     }
 
-    // graceful u reset: clear the MSB column, then the LSB column, alternating each period
+    const b8 alt_pred   = alt_ci ? sc3_take(sc3_get(ti_sc3s(alt_ci), idx[alt_ci-1])) : base_pred;
+    const b8 alt_over_na= t->use_alt_on_na >= 8;
+    const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+    t->nflushes += pred != take;
+
+    if (pred != alt_pred) {
+        struct tag_u *provider_tag_u = &ti_tag_us(provider_ci)[idx[provider_ci-1]];
+        provider_tag_u->u = sc_next(provider_tag_u->u, pred == take);
+    }
+
+    if ((alt_pred != provider_pred) && is_provider_na) {
+        // @Todo: macro for 2-4 bit general sc updates
+        const u8 sc4 = t->use_alt_on_na;
+        if (alt_pred == take)
+            t->use_alt_on_na = sc4 == 15 ? sc4 : sc4 + 1;
+        else
+            t->use_alt_on_na = sc4 == 0  ? sc4 : sc4 - 1;
+    }
+
+    if (pred != take && provider_pred != take && provider_ci < (ncomponents-1)) {
+        const u64 start_ci = provider_ci + 1;
+
+        u64 alloc_ci;
+        {
+            u64 useless_mask= 0; relies_on(mask_fits_u64(t->ncomponents)); // rely on assumption
+            for (u64 ci = start_ci; ci < ncomponents; ++ci)
+                useless_mask |= ((u64) (ti_tag_us(ci)[idx[ci-1]].u == 0)) << ci;
+            u64 kept_useless_mask = t->rng & useless_mask;
+            xorshift64(&t->rng);
+
+            // (B) Avoiding ping-phenomenon:
+            // every set bit needs all lower bits unset for ctzll reach it, making ctzll a probability halving search
+            alloc_ci =  kept_useless_mask   ? __builtin_ctzll(kept_useless_mask):
+                        useless_mask        ? __builtin_ctzll(useless_mask)     :
+                        0;
+        }
+
+        if (alloc_ci) {
+            struct tag_u *alloc_tag_u = &ti_tag_us(alloc_ci)[idx[alloc_ci-1]];
+            alloc_tag_u->tag= tag[alloc_ci-1];
+            alloc_tag_u->u  = 0; // strong not useful
+
+            sc3_update(ti_sc3s(alloc_ci), idx[alloc_ci-1], take ? SC3_WT : SC3_WN);
+
+        } else {
+            // base predictor is never allocated, so ci == 0 means not found
+            for (u64 ci = start_ci; ci < ncomponents; ++ci)
+                --ti_tag_us(ci)[idx[ci-1]].u;
+        }
+    }
+
+    // periodic u reset (@Note: no effect on accuracy on course workloads; consider dropping)
     if (++t->u_tick % t->u_reset_period == 0) {
+        // alternatingly every period, clear MSB or clear LSB
         u8 keep = ((t->u_tick / t->u_reset_period) & 1) ? 0b01 : 0b10;
-        for (u64 e = 0; e < ntagged_components*nentries; ++e)
-            t->base_tag_us[e].u &= keep;
+        for (u64 e = 0; e < ntagged_components*nentries_per_tc; ++e)
+            t->tag_us[e].u &= keep;
     }
 
     // folded histories: shift in `take`, shift out the bit at age L-1
-    for (u64 i = 1; i <= ntagged_components; ++i) {
-        struct tage_tagged *ti = &t->t1_etc[i-1];
+    for (u64 ci = 1; ci < ncomponents; ++ci) {
+        struct tage_tagged *ti = &t->t1_etc[ci-1];
         u64 L   = ti->L;
         u64 T   = ti->tag_nbits;
         b8  out = (ghr >> (L-1)) & 1;
@@ -883,9 +975,12 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
         ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
     }
 
-    #undef tag_u
-    #undef sc3_idx
+    #undef SC3_WT
+    #undef SC3_WN
+    #undef ti_tag_us
+    #undef ti_sc3s
 }
+
 
 int main(int argc, char **argv)
 {
@@ -967,57 +1062,7 @@ int main(int argc, char **argv)
 
     struct gshare gshare_classic= gshare_init(persist, 10, 10);
     struct gshare gshare_fold   = gshare_init(persist, 10, 32);
-
-    struct tage tage = {0};
-    {
-        // const u64 ncomponents   = 7;
-        // const u64 idx_nbits     = 10;
-        const u64 ncomponents   = 5;
-        const u64 idx_nbits     = 10;
-
-        tage.ncomponents    = ncomponents;
-        tage.idx_nbits      = idx_nbits;
-        tage.path_nbits     = 16;
-        tage.u_reset_period = 1 << 18;
-        __Assert(tage.ncomponents > 1);
-        __Assert(tage.idx_nbits <= PCW_NBITS);
-
-        const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
-        const u64 ntagged_components    = ncomponents-1;
-        __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
-        __Assert(tage.path_nbits <= 2*idx_nbits); // path_fold folds once
-
-        tage.t1_etc= arena_push_array(persist, tage.t1_etc, ntagged_components);
-        tage.t0.scs= arena_push_array(persist, tage.t0.scs, nsc_wins);
-        for (u64 i = 0; i < nsc_wins; ++i)
-            tage.t0.scs[i] = U64_SC_WIN_DEFAULT;
-
-        const u64 ntagged_entries       =(1 << idx_nbits) * ntagged_components;
-        const u64 nsc3_wins_per_table   = 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)-LOG2_NSC3s_PER_U64);
-        const u64 ntotal_sc3_wins = nsc3_wins_per_table * ntagged_components;
-        tage.base_tag_us = arena_push_array(persist, tage.base_tag_us,ntagged_entries); // zeroed
-        tage.base_sc3s   = arena_push_array(persist, tage.base_sc3s,  ntotal_sc3_wins);
-        for (u64 i = 0; i < ntotal_sc3_wins; ++i)
-            tage.base_sc3s[i] = U64_SC3_WIN_DEFAULT;
-        for (u64 i = 0; i < ntagged_components; ++i) {
-            tage.t1_etc[i].L        = 1 << (i+1);
-            tage.t1_etc[i].tag_nbits= idx_nbits; // @Todo: this can be configurable per table/component
-            tage.t1_etc[i].fi       = 0;
-            tage.t1_etc[i].ft0      = 0;
-            tage.t1_etc[i].ft1      = 0;
-            __Assert(tage.t1_etc[i].tag_nbits >= 2 && tage.t1_etc[i].tag_nbits <= 14); // ft1 width >= 1; tag_u.tag is 14 bits
-        }
-        __Assert(tage.t1_etc[ntagged_components-1].L <= 64); // GH_LEN
-
-        tage.use_alt_on_na  = 0;
-        tage.u_tick         = 0;
-        tage.rng            = 0x9E3779B97F4A7C15ull;
-        tage.nflushes       = 0;
-
-        tage._idx = arena_push_array(persist, tage._idx,    ntagged_components);
-        tage._tag = arena_push_array(persist, tage._tag,    ntagged_components);
-        tage._cand= arena_push_array(persist, tage._cand,   ntagged_components);
-    }
+    struct tage tage    = tage_init(persist);
 
     struct tage_sc tage_sc = tage_sc_init(persist, 3); // logscale 0..4; 3 = cookbook default
 
