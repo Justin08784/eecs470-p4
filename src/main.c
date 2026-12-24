@@ -26,9 +26,26 @@ It can be memory unit model instead too, with SQ/LQ, non-blockingness, prefetchi
 
 
 Non-bullshit takes:
-- Block-indexed
-- N-block ahead-pipelining to rid of NLP (next-line predictor)
-https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
+- indexing by basic block
+- N-block ahead-pipelining to (either or both)
+    - 1. improve clock frequency (can get rid of next-line predictor, NLP)
+    - 2. predict multiple taken blocks per cycle
+    - References
+        - Seznec 1996 original
+        - ahead-pipelining recovery with checkpointed state:
+            - Seznec 2003 (section 4.3)
+            - Cai 2025 (section 5.4)
+
+- data-dependent conditional branch correction:
+    - in BTB, each conditional branch stores rs1i, rs2i, and usefulness counters
+    - for each conditional branch, BPU reads rs1 and rs2 from a stale copy of the architectural RF (indexed by arch reg unlike PRF)
+        - "staleness" (i.e. cycle lag) varies: post-retire RF > post-complete RF > immediate (0 cycles; not buildable)
+        - in your model make sure to vary cycle lag in a realistic range
+    - lookup index := hash(pc, rs1, rs2) into a tagged table
+    (@Note: drop either register if not informative; control dynamically with usefulness counter per pattern: both, rs1 only, rs2 only)
+    - override TAGE conditional on "prefer correction to TAGE" usefulness counter
+    - also compare against control indexed by hash(pc) only to see how much the registers contribute
+- Seznec's code: https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
 */
 
 #define ARENA_IMPLEMENTATION
@@ -611,20 +628,8 @@ void region_btb_update(struct region_btb *btb, const struct branch_info *b_info)
 // #define NSCs_PER_U64        (1<<LOG2_NSCs_PER_U64)
 #define u64_sc_win(i)       ((i) >> LOG2_NSCs_PER_U64)
 #define u64_sc_off(i)       (((i) & mask_from_nbits(LOG2_NSCs_PER_U64)) << 1)
-#define sc_take(sc)         (!!((sc) & 0b10))
-#define sc_next(sc, take)   ((take) ? ((sc) == 3 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
 #define U64_SC_WIN_DEFAULT  0xAAAAAAAAAAAAAAAA // each sc is initialized to 2 (weakly taken)
 // #define U64_SC_WIN_DEFAULT  UINT64_MAX
-
-// 3-bit counters, each in a 4-bit slot: 16 per u64
-#define LOG2_NSC3s_PER_U64  4
-// #define NSCs_PER_U64        (1<<LOG2_NSCs_PER_U64)
-#define u64_sc3_win(i)      ((i) >> LOG2_NSC3s_PER_U64)
-#define u64_sc3_off(i)      (((i) & mask_from_nbits(LOG2_NSC3s_PER_U64)) << 2)
-#define sc3_take(sc)        (!!((sc) & 0b100))
-#define sc3_next(sc, take)  ((take) ? ((sc) == 7 ? (sc) : (sc) + 1) : ((sc) == 0 ? (sc) : (sc) - 1))
-#define sc3_weak(sc)        ((sc) == 3 || (sc) == 4)
-#define U64_SC3_WIN_DEFAULT 0x4444444444444444 // each sc is initialized to 4 (weakly taken)
 
 static inline u8 sc_get(u64 *wins, u64 i)
 {
@@ -639,18 +644,10 @@ static inline void sc_update(u64 *wins, u64 i, u8 sc_n)
     wins[win] |= ((u64)sc_n) << off;
 }
 
-static inline u8 sc3_get(u64 *wins, u64 i)
-{
-    return (wins[u64_sc3_win(i)] >> u64_sc3_off(i)) & 0b111;
-}
-
-static inline void sc3_update(u64 *wins, u64 i, u8 sc_n)
-{
-    u64 win = u64_sc3_win(i);
-    u64 off = u64_sc3_off(i);
-    wins[win] &= ~(0b1111ull << off);
-    wins[win] |= ((u64)sc_n) << off;
-}
+// n-bit saturating counter
+#define scn_take(sc, n)         (((sc) >> ((n) - 1)) & 1)
+#define scn_next(sc, n, take)   ((take) ? (sc) + ((sc) != mask_from_nbits(n)) : (sc) - ((sc) != 0))
+#define sc3_weak(sc)            ((sc) == 3 || (sc) == 4)
 
 // saturating counters indexed by pc bits
 struct bimodal {
@@ -709,9 +706,9 @@ void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
 {
     u64 idx = (pcw ^ g->fhr) & mask_from_nbits(g->fh_len);
     u8 sc   = sc_get(g->scs, idx);
-    g->nflushes += sc_take(sc) != take;
+    g->nflushes += scn_take(sc, 2) != take;
 
-    sc_update(g->scs, idx, sc_next(sc, take));
+    sc_update(g->scs, idx, scn_next(sc, 2, take));
     b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
     g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
 }
@@ -725,10 +722,18 @@ struct tag_u {
 };
 _Static_assert(sizeof(struct tag_u) == 2);
 
-struct tage_tagged {
+struct tage_table_md {
     u64 L;
     u64 tag_nbits;
     u64 fi, ft0, ft1;
+};
+
+struct tage_entry {
+    pc_t tag;
+
+    u16 ctr : 3;
+    u16 u   : 2;
+    u16 vld : 1;
 };
 
 struct tage {
@@ -739,14 +744,11 @@ struct tage {
     u64 u_reset_period; // conditional branches between u-column resets (256K in the 2006 paper)
 
     // states
-    struct {
-        u64 *scs;
-    } t0; // bimodal predictor
+    u64 *base_scs; // T0: bimodal predictor
 
-    // tagged tage tables (T1, T2, ...); entry j of T_i is at (i-1)*(1<<idx_nbits) + j
-    struct tag_u        *tag_us;
-    u64                 *sc3s;  // element (i-1)*nsc3s_per_table + j
-    struct tage_tagged  *t1_etc;
+    // tagged components, or tcs (T1, T2, ...)
+    struct tage_entry       *tc_entries;
+    struct tage_table_md    *tc_table_mds;
 
     i8  use_alt_on_na;  // 4-bit signed counter: >= 0 means use altpred on newly allocated entries
     u64 u_tick;         // conditional branches seen, for the u reset
@@ -757,6 +759,7 @@ struct tage {
     // scratch
     u64 *_idx;
     u64 *_tag;
+    struct tage_entry **_ti_entries;
 };
 // global history ring (or u64 ghr for L_max <= 64) and phist stay shared, outside the tables
 
@@ -793,47 +796,45 @@ struct tage tage_init(struct arena *a)
     tage.idx_nbits      = idx_nbits;
     tage.path_nbits     = 16;
     tage.u_reset_period = 1 << 18;
-    __Assert(tage.ncomponents > 1);
-    __Assert(mask_fits_u64(tage.ncomponents)); // establish assumption
-    __Assert(tage.idx_nbits <= PCW_NBITS);
+    __Assert(ncomponents > 1);
+    __Assert(mask_fits_u64(ncomponents)); // establish assumption
+    __Assert(idx_nbits <= PCW_NBITS);
 
     const u64 nsc_wins              = 1 << (max(idx_nbits, LOG2_NSCs_PER_U64)-LOG2_NSCs_PER_U64);
     const u64 ntagged_components    = ncomponents-1;
     __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
     __Assert(tage.path_nbits <= 2*idx_nbits); // path_fold folds once
 
-    tage.t1_etc= arena_push_array(a, tage.t1_etc, ntagged_components);
-    tage.t0.scs= arena_push_array(a, tage.t0.scs, nsc_wins);
+    tage.tc_table_mds= arena_push_array(a, tage.tc_table_mds, ntagged_components);
+    tage.base_scs= arena_push_array(a, tage.base_scs, nsc_wins);
     for (u64 i = 0; i < nsc_wins; ++i)
-        tage.t0.scs[i] = U64_SC_WIN_DEFAULT;
+        tage.base_scs[i] = U64_SC_WIN_DEFAULT;
 
-    const u64 nentries_per_tc   = (1 << idx_nbits);
-    const u64 nsc3_wins_per_tc  = 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)-LOG2_NSC3s_PER_U64);
-        // @Note: 1 << (max(idx_nbits, LOG2_NSC3s_PER_U64)) is nentries_per_tc clamped up to a minimum
-        // of 16 so we allocate at least one u64
+    const u64 nentries_per_tc   = 1 << idx_nbits;
     const u64 ntotal_entries    = nentries_per_tc*ntagged_components;
-    const u64 ntotal_sc3_wins   = nsc3_wins_per_tc*ntagged_components;
-    tage.tag_us = arena_push_array(a, tage.tag_us,  ntotal_entries); // zeroed
-    tage.sc3s   = arena_push_array(a, tage.sc3s,    ntotal_sc3_wins);
-    for (u64 i = 0; i < ntotal_sc3_wins; ++i)
-        tage.sc3s[i] = U64_SC3_WIN_DEFAULT;
+    tage.tc_entries = arena_push_array(a, tage.tc_entries, ntotal_entries);
+    #define SC3_WT 4
+    for (u64 i = 0; i < ntotal_entries; ++i)
+        tage.tc_entries[i].ctr = SC3_WT;
+    #undef SC3_WT 
     for (u64 i = 0; i < ntagged_components; ++i) {
-        tage.t1_etc[i].L        = 1 << (i+1);
-        tage.t1_etc[i].tag_nbits= idx_nbits; // @Todo: this can be configurable per table/component
-        tage.t1_etc[i].fi       = 0;
-        tage.t1_etc[i].ft0      = 0;
-        tage.t1_etc[i].ft1      = 0;
-        __Assert(tage.t1_etc[i].tag_nbits >= 2 && tage.t1_etc[i].tag_nbits <= 14); // ft1 width >= 1; tag_u.tag is 14 bits
+        tage.tc_table_mds[i].L        = 1 << (i+1);
+        tage.tc_table_mds[i].tag_nbits= idx_nbits; // @Todo: this can be configurable per table/component
+        tage.tc_table_mds[i].fi       = 0;
+        tage.tc_table_mds[i].ft0      = 0;
+        tage.tc_table_mds[i].ft1      = 0;
+        __Assert(tage.tc_table_mds[i].tag_nbits >= 2 && tage.tc_table_mds[i].tag_nbits <= 14); // ft1 width >= 1; tag_u.tag is 14 bits
     }
-    __Assert(tage.t1_etc[ntagged_components-1].L <= 64); // GH_LEN
+    __Assert(tage.tc_table_mds[ntagged_components-1].L <= 64); // GH_LEN
 
     tage.use_alt_on_na  = 8; // weakly prefer
     tage.u_tick         = 0;
     tage.rng            = XORSHIFT64_INITIAL;
     tage.nflushes       = 0;
 
-    tage._idx = arena_push_array(a, tage._idx,    ntagged_components);
-    tage._tag = arena_push_array(a, tage._tag,    ntagged_components);
+    tage._idx = arena_push_array(a, tage._idx, ntagged_components);
+    tage._tag = arena_push_array(a, tage._tag, ntagged_components);
+    tage._ti_entries = arena_push_array(a, tage._ti_entries, ntagged_components);
     return tage;
 }
 
@@ -841,88 +842,106 @@ struct tage tage_init(struct arena *a)
 // Seznec & Michaud 2006, sections 3.2.1-3.2.4. ghr/phr are the histories *before* this branch.
 void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
 {
+    #define USE_HCPRED
+    // hcpred defined in Seznec 2024, TAGE an engineering cookbook. Replaces altpred during lookup due to:
+    // 1. marginal accuracy improvement
+    // 2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
+
     #define SC3_WT 4
     #define SC3_WN 3
-    // ci := component_index (0 base, t1 first tagged table, ...)
-    // tc := tagged component
-
     const u64 ncomponents       = t->ncomponents;
     const u64 ntagged_components= ncomponents - 1;  // tagged tables T1..TN
     const u64 idx_nbits         = t->idx_nbits;
     const u64 nentries_per_tc   = 1ull << idx_nbits;
-    const u64 nsc3_wins_per_tc  = 1ull <<(max(idx_nbits, LOG2_NSC3s_PER_U64) - LOG2_NSC3s_PER_U64);
 
     // index and tag for every tagged table
-    for (u64 ci = 1; ci < ncomponents; ++ci) {
-        struct tage_tagged *ti = &t->t1_etc[ci-1];
+    for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
+        struct tage_table_md *ti = &t->tc_table_mds[ci-1];
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
         u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, ci);
-        t->_idx[ci-1]= (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
-        t->_tag[ci-1]= (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
+        t->_idx[ci-1]       = (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        t->_tag[ci-1]       = (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
+        t->_ti_entries[ci-1]= &t->tc_entries[(ci-1)*nentries_per_tc + t->_idx[ci-1]];
     }
 
-    const u64 *idx = t->_idx;
-    const u64 *tag = t->_tag;
+    u64 *tag = t->_tag;
+    struct tage_entry **ti_entries = t->_ti_entries;
 
-    // ci > 0
-    #define ti_tag_us(ci)   (&t->tag_us[((ci)-1)*nentries_per_tc])
-    #define ti_sc3s(ci)     (&t->sc3s  [((ci)-1)*nsc3_wins_per_tc])
-
+    // 1. lookup phase
     u64 provider_ci = 0;
     u64 alt_ci      = 0;
+#ifdef USE_HCPRED
+    u64 hcpred_ci   = 0;
+#endif
     for (u64 ci = t->ncomponents-1; ci >= 1; --ci) {
-        if (tag[ci-1] == ti_tag_us(ci)[idx[ci-1]].tag) {
+        const struct tage_entry *e = ti_entries[ci-1];
+        if (e->vld && tag[ci-1] == e->tag) {
             // hit
-            if (provider_ci) {
+            if (provider_ci && !alt_ci)
                 alt_ci = ci;
-                break;
-            } else {
+            if (!provider_ci)
                 provider_ci = ci;
-            }
+#ifdef USE_HCPRED
+            if (!hcpred_ci && !sc3_weak(e->ctr))
+                hcpred_ci = ci;
+#endif
         }
     }
 
     const u64 base_idx  = pcw & mask_from_nbits(idx_nbits);
-    const u8 base_sc    = sc_get(t->t0.scs, base_idx);
-    const b8 base_pred  = sc_take(base_sc);
+    const u8 base_sc    = sc_get(t->base_scs, base_idx);
+    const b8 base_pred  = scn_take(base_sc, 2);
 
     b8 provider_pred;
     b8 is_provider_na; // na := newly allocated
     if (provider_ci) {
-        const u8 provider_ctr   = sc3_get(ti_sc3s(provider_ci), idx[provider_ci-1]);
-        const u8 provider_u     = ti_tag_us(provider_ci)[idx[provider_ci-1]].u;
-        provider_pred = sc3_take(provider_ctr);
-        is_provider_na= (provider_u == 0) && ((provider_ctr == SC3_WT) || (provider_ctr == SC3_WN));
-
-        // update provider
-        sc3_update(ti_sc3s(provider_ci), idx[provider_ci-1], sc3_next(provider_ctr, take));
+        const struct tage_entry *provider_e = ti_entries[provider_ci-1];
+        provider_pred = scn_take(provider_e->ctr, 3);
+        is_provider_na= (provider_e->u == 0) && ((provider_e->ctr == SC3_WT) || (provider_e->ctr == SC3_WN));
     } else {
-        const u8 provider_sc    = base_sc;
-        provider_pred   = base_pred;
-        is_provider_na  = 0;
-
-        // update provider
-        sc_update(t->t0.scs, base_idx, sc_next(provider_sc, take));
+        provider_pred       = base_pred;
+        is_provider_na      = 0;
     }
 
-    const b8 alt_pred   = alt_ci ? sc3_take(sc3_get(ti_sc3s(alt_ci), idx[alt_ci-1])) : base_pred;
+    const b8 alt_pred   = alt_ci    ? scn_take(ti_entries[alt_ci-1]->ctr, 3)    : base_pred;
     const b8 alt_over_na= t->use_alt_on_na >= 8;
+#ifdef USE_HCPRED
+    const b8 hcpred_pred= hcpred_ci ? scn_take(ti_entries[hcpred_ci-1]->ctr, 3) : base_pred;
+    const b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
+    // const b8 pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
+#else
     const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+#endif
+
+    // 2. update phase
     t->nflushes += pred != take;
 
-    if (pred != alt_pred) {
-        struct tag_u *provider_tag_u = &ti_tag_us(provider_ci)[idx[provider_ci-1]];
-        provider_tag_u->u = sc_next(provider_tag_u->u, pred == take);
+    // update provider
+    if (provider_ci) {
+        struct tage_entry *provider_e = ti_entries[provider_ci-1];
+        provider_e->ctr = scn_next(provider_e->ctr, 3, take);
+    } else {
+        sc_update(t->base_scs, base_idx, scn_next(base_sc, 2, take));
     }
 
-    if ((alt_pred != provider_pred) && is_provider_na) {
-        // @Todo: macro for 2-4 bit general sc updates
-        const u8 sc4 = t->use_alt_on_na;
-        if (alt_pred == take)
-            t->use_alt_on_na = sc4 == 15 ? sc4 : sc4 + 1;
-        else
-            t->use_alt_on_na = sc4 == 0  ? sc4 : sc4 - 1;
+#ifdef USE_HCPRED
+    if (provider_pred != alt_pred) {
+        struct tage_entry *provider_e = ti_entries[provider_ci-1];
+        provider_e->u = scn_next(provider_e->u, 2, provider_pred == take);
     }
+
+    if ((hcpred_pred != provider_pred) && is_provider_na)
+    // if ((hcpred_pred != provider_pred)) // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
+        t->use_alt_on_na = scn_next(t->use_alt_on_na, 4, hcpred_pred == take);
+#else
+    if (pred != alt_pred) {
+        struct tage_entry *provider_e = ti_entries[provider_ci-1];
+        provider_e->u = scn_next(provider_e->u, 2, pred == take);
+    }
+
+    if ((alt_pred != provider_pred) && is_provider_na)
+        t->use_alt_on_na = scn_next(t->use_alt_on_na, 4, alt_pred == take);
+#endif
 
     if (pred != take && provider_pred != take && provider_ci < (ncomponents-1)) {
         const u64 start_ci = provider_ci + 1;
@@ -931,7 +950,7 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
         {
             u64 useless_mask= 0; relies_on(mask_fits_u64(t->ncomponents)); // rely on assumption
             for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                useless_mask |= ((u64) (ti_tag_us(ci)[idx[ci-1]].u == 0)) << ci;
+                useless_mask |= ((u64) (ti_entries[ci-1]->u == 0)) << ci;
             u64 kept_useless_mask = t->rng & useless_mask;
             xorshift64(&t->rng);
 
@@ -943,16 +962,17 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
         }
 
         if (alloc_ci) {
-            struct tag_u *alloc_tag_u = &ti_tag_us(alloc_ci)[idx[alloc_ci-1]];
-            alloc_tag_u->tag= tag[alloc_ci-1];
-            alloc_tag_u->u  = 0; // strong not useful
-
-            sc3_update(ti_sc3s(alloc_ci), idx[alloc_ci-1], take ? SC3_WT : SC3_WN);
+            *ti_entries[alloc_ci-1] = (struct tage_entry) {
+                .tag= tag[alloc_ci-1],
+                .ctr= take ? SC3_WT : SC3_WN,
+                .u  = 0, // strong not useful
+                .vld= 1
+            };
 
         } else {
             // base predictor is never allocated, so ci == 0 means not found
             for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                --ti_tag_us(ci)[idx[ci-1]].u;
+                --ti_entries[ci-1]->u;
         }
     }
 
@@ -961,12 +981,12 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
         // alternatingly every period, clear MSB or clear LSB
         u8 keep = ((t->u_tick / t->u_reset_period) & 1) ? 0b01 : 0b10;
         for (u64 e = 0; e < ntagged_components*nentries_per_tc; ++e)
-            t->tag_us[e].u &= keep;
+            t->tc_entries[e].u &= keep;
     }
 
     // folded histories: shift in `take`, shift out the bit at age L-1
     for (u64 ci = 1; ci < ncomponents; ++ci) {
-        struct tage_tagged *ti = &t->t1_etc[ci-1];
+        struct tage_table_md *ti = &t->tc_table_mds[ci-1];
         u64 L   = ti->L;
         u64 T   = ti->tag_nbits;
         b8  out = (ghr >> (L-1)) & 1;
@@ -975,10 +995,9 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
         ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
     }
 
+    #undef USE_HCPRED
     #undef SC3_WT
     #undef SC3_WN
-    #undef ti_tag_us
-    #undef ti_sc3s
 }
 
 
@@ -1203,9 +1222,9 @@ int main(int argc, char **argv)
             { // bimodal
                 u64 idx = pcw & mask_from_nbits(bimodal.pcw_nbits);
                 u8 sc   = sc_get(bimodal.scs, idx);
-                bimodal.nflushes += sc_take(sc) != b_info->take;
+                bimodal.nflushes += scn_take(sc, 2) != b_info->take;
 
-                sc_update(bimodal.scs, idx, sc_next(sc, b_info->take));
+                sc_update(bimodal.scs, idx, scn_next(sc, 2, b_info->take));
             }
 
             gshare_update(&gshare_classic,  pcw, ghr, b_info->take);
