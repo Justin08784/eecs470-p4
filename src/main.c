@@ -1144,6 +1144,13 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
 
 void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
 {
+    // @Todo: worthwhile optimizations (slop)
+    // - add loop predictor
+    // - if the prediction comes from a base entry that has never been trained, exit at the first backward branch instead of predicting "no exit".
+    // need one valid bit per base entry
+    // - two allocations per flush: when a flush allocates an entry, also allocate a second one at least two tables higher. A branch that needs long
+    // history then gets there in fewer flushes.
+
     __Assert(bb->nbranches > 0);
     const struct branch_info *last_branch = &bb->b_infos[bb->nbranches-1];
     const u64 ncond_branches = bb->nbranches - !last_branch->cond;
@@ -1339,7 +1346,6 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
         else                provider_e->sc  = scn_next(provider_e->sc,  2, provider_pred);
 
     } else {
-        // @Todo: try base with sc3; apparently it helps
         const b8 is_exit_confidence_weak = provider_ci ? sc3_weak(provider_e->ctr) : (provider_e->sc == SC_WN) || (provider_e->sc == SC_WT);
 
         if (is_exit_confidence_weak) {
@@ -1415,18 +1421,18 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
                 t->entries[e].u &= keep;
         }
 
-        const b8 take = bb->b_infos[i].take;
+        const b8 take_i = bb->b_infos[i].take;
         for (u64 ci = 1; ci < ncomponents; ++ci) {
             struct tage_table_md *ti = &t->table_mds[ci];
             u64 L   = ti->L;
             u64 T   = ti->tag_nbits;
             b8  out = (ghr >> (L-1)) & 1;
-            ti->fi  = update_fh(ti->fi,  idx_nbits, (L-1) % idx_nbits,  take, out);
-            ti->ft0 = update_fh(ti->ft0, T,         (L-1) % T,          take, out);
-            ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
+            ti->fi  = update_fh(ti->fi,  idx_nbits, (L-1) % idx_nbits,  take_i, out);
+            ti->ft0 = update_fh(ti->ft0, T,         (L-1) % T,          take_i, out);
+            ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take_i, out);
         }
 
-        ghr = (ghr << 1) | take;
+        ghr = (ghr << 1) | take_i;
     }
 
     #undef USE_HCPRED
@@ -1599,8 +1605,8 @@ int main(int argc, char **argv)
         u64 stats[8];   // indexed by: {take,hit,match}. @Note: match is meaningful iff hit
     };
 
-    // struct btb btb = {.nsets=64, .nways=4};
-    struct btb btb = {.nsets=8, .nways=4};
+    struct btb btb = {.nsets=64, .nways=4};
+    // struct btb btb = {.nsets=8, .nways=4};
     // struct btb btb = {.nsets=4, .nways=2};
 
     // struct btb btb = {.nsets=2, .nways=2};
