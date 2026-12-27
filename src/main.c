@@ -1034,6 +1034,11 @@ struct basic_block {
     u64 phr;
 };
 
+struct sub_block_shape {
+    const u64 align_nbits;
+    const u64 nbranch_slots;
+};
+
 // @Definitions:
 // - bb := basic block (it's actually a fetch block with embedded strongly biased not-taken branches)
 // - bb alignment size := 2^align_nbits words; a bb can begin at any (word-aligned) address but it must terminate before
@@ -1062,8 +1067,31 @@ struct bb_tage {
     u64 path_nbits;     // path history bits folded into the index (16 in the 2006 paper)
     u64 u_reset_period; // conditional branches between u-column resets (256K in the 2006 paper)
 
-    u64 bb_align_nbits;
-    u64 bb_nbranch_slots;
+    // u64 bb_align_nbits;
+    // u64 bb_nbranch_slots;
+    // @Note: these bb_* parameters break up basic blocks into canonical sub-blocks according to two rules:
+    // 1. end alignment: a block that spans an alignment boundary must split into two sub-blocks joined at that boundary
+    // 2. slot capacity: a sub-block may not contain more branches then the nbranch_slots capacity. If already at capacity,
+    // the next added branch will start a new sub-block at that branch's pcw.
+    // e.g. if nbranch_slots = 3, it can store up to A. (3 cond) OR B. (2 cond followed by 1 uncond). This arrangement is possible
+    // because the tail slot is dual-purpose (stores 3rd cond in A., uncond in B.)
+    //
+    // Q: Does direction prediction need to be constrained by *all* sub-block rules?
+    // A: No. Only the BTB does.
+    // 1. Keep alignment only (current): woff index the full alignment. We can even choose a different sub-block for TAGE,
+    // but this is probably not advisable if BTB and TAGE go out of sync (but I didn't think so hard about this one...
+    // it's possible this isn't a problem if both alignments are pow2 aligned <which they will be>)
+    // 2. Keep branch slot capacity only (Seznec's branch ordinals): e.g. for nbranch_slots = 4, use a 2-bit ordinal to
+    // identify the branch's slot position in the sub-block. Cost: complexity (I'm lazy). Also it seems possible that an ordinal can
+    // misidentify the branch if the BTB/TAGE go out of sync (e.g. BTB adds a new branch before existing ones in a sub-block
+    // that TAGE doesn't know about).
+    // 3. Keep neither (store the full pcw of the exit): now the exit can be arbitrarily far (down) from the entry.
+    // i.e. we are storing full unconstrained bbs. Cost: 14 bits to store full pcw. Expensive!
+    // Whenever a TAGE sub-block spans several BTB sub-blocks, TAGE can idle while BTB walks/munches through them.
+    // The BTB can idle similarly by storing a "skip N upcoming sub-blocks" counter. A BTB that is pc-only indexed
+    // must store the line's contents, but a BTB that is hash(pc, history) indexed <with confidence gating>
+    // can cull never taken cond branches to conserve on slot space (at the cost of storing multiple "history-conditioned"
+    // views of the same line).
 
     // states
     struct tage_table_md *table_mds;// @Note: index 0 is base (ignored)
@@ -1074,6 +1102,7 @@ struct bb_tage {
     u64 rng;            // xorshift state for allocation choice
 
     u64 nflushes;
+    u64 ndecode_resteers;
 
     // scratch
     u64 *_tag;
@@ -1099,14 +1128,6 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     tage.idx_nbits          = idx_nbits;
     tage.path_nbits         = path_nbits;
     tage.u_reset_period     = 1 << 18;
-
-    // @Todo: parameterize:
-    const u64 bb_align_nbits    = 4; // log2(64B / (4B/word)) = 4
-    const u64 bb_nbranch_slots  = 3;
-    __Assert(bb_align_nbits     <= PCW_NBITS);
-    __Assert(bb_nbranch_slots   <= (1 << bb_align_nbits)); // a bb can only fill 1 << align_nbits branch slots
-    tage.bb_align_nbits     = bb_align_nbits;
-    tage.bb_nbranch_slots   = bb_nbranch_slots;
 
     const u64 nentries_per_c    = 1ull << idx_nbits;
     const u64 ntotal_entries    = nentries_per_c * ncomponents;
@@ -1142,7 +1163,7 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     return tage;
 }
 
-void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
+void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
     // @Todo: worthwhile optimizations (slop)
     // - add loop predictor
@@ -1157,7 +1178,7 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
     if (ncond_branches == 0)
         return;
     const struct branch_info *last_cond_branch = &bb->b_infos[ncond_branches-1];
-    const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(t->bb_align_nbits);
+    const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(btb_sb_shape->align_nbits);
 
     const pc_t entry_pcw = bb->entry_pcw;
     const u64 phr = bb->phr;
@@ -1238,10 +1259,13 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
     // 2. update phase
     const b8 take = last_cond_branch->take;
 
-    // end_pcw: where fetch leaves the line: at the predicted exit, otherwise into the next line.
-    // A predicted exit without a conditional branch there does not count (the BTB ignores it).
-    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(t->bb_align_nbits);
-    const pc_t next_line_pcw= line_pcw + (1 << t->bb_align_nbits);
+    // end_pcw :=
+    // if (predict exit at or before last insn in line), pcw of predicted exit
+    // else (fallthrough), sentinel (pcw of first insn of contiguously next line)
+    // @Note: if predicted exit is not actually a branch in BTB (could happen due to multiple
+    // lines aliasing to same TAGE entry), it will be treated as fallthrough
+    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(btb_sb_shape->align_nbits);
+    const pc_t next_line_pcw= line_pcw + (1 << btb_sb_shape->align_nbits);
     const pc_t real_end_pcw = take ? last_cond_branch->pcw : next_line_pcw;
     pc_t pred_end_pcw       = next_line_pcw;
     pc_t provider_end_pcw   = next_line_pcw;
@@ -1250,6 +1274,7 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
     pc_t hcpred_end_pcw     = next_line_pcw;
 #endif
     for (u64 i = 0; i < ncond_branches; ++i) {
+        // searching the (perfect) "BTB" for the supposed predicted exit
         const pc_t pcw = bb->b_infos[i].pcw;
         if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
         if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
@@ -1268,23 +1293,32 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
     t->nflushes += !pred_right;
 
     if (pred_end_pcw < real_end_pcw) {
-        // exit_unknown_continue flush: <@Todo: this explanation is my ideas expressed in slop; audit>
+        // exit_unknown_continue flush:
         // @Note: TAGE predicted "exit at X", but X resolved not-taken and this bb has at least one more conditional branch.
-        // The CPU refetches at X+1 but does not yet know–– even with a perfect BTB, which gives positions, not directions––
-        // whether a later branch Y is the exit, or whether the bb has no exit at all.
+        // The CPU resumes fetch at X+1 but does not yet know–– even with a perfect BTB, which only gives positions––
+        // whether a later branch Y is the exit, or whether the bb any exit at all.
         //
-        // Do not look up X+1: as an entry address it creates a non-canonical bb in the BTB/TAGE, which becomes useless
-        // once TAGE predicts this bb correctly.
-        // Do not look up this bb again: entry_pcw / ghr / phr have not changed (they only update after a full bb), and
-        // the provider names only one exit, so it says nothing about the branches after X.
-        // The recovery policy must generate a prediction without consulting TAGE again.
-        // (@Note: the prediction generated by the recovery policy does not train the BPU; no counter, u, allocation, use_alt_on_na or history update.
-        // The block is still trained once, when its real exit is known, using the original lookup.)
-        //
-        // Hardware updates TAGE once for this bb, as soon as its exit conditions are known:
+        // Hardware updates TAGE for this bb only as soon as its exit conditions are known:
         // 1. Y, the first taken branch after X, resolves (exit at Y), or
         // 2. no exit: every remaining conditional branch in the bb resolves not-taken.
-        // In practice, this means the update is delayed in the BPU update queue until the exit conditions are known.
+        // @Note: In practice, an update will be held in the BPU update queue until the exit conditions are known.
+        //
+        // Meanwhile, a recovery policy must guess the current line's exit conditions to direct the resumed fetch.
+        // - this guess can be generated without consulting TAGE again for this line).
+        // - the prediction generated by the recovery policy does not train the BPU; no counter, u, allocation, use_alt_on_na or history update.
+        //
+        // Q1: Why not immediately push an incomplete-info update indexed at hash(entry pcw X+1, history) to BTB/TAGE?
+        // A1: @Definition: A canonical sub-block is a sub-block whose entry address is used under perfect prediction (or
+        // a member of the set of sub-blocks obtained by breaking up the executed branch trace left->to->right greedily according
+        // to the sub-block's two rules).
+        //
+        // Since, when TAGE learns to predict this bb accurately control flow will never enter at X+1, the X+1-keyed entry
+        // will be non-canonical (i.e. useless i.e. pollution). The sub-block must still be trained once, when its real exit
+        // is known (using the original lookup).
+        //
+        // Q2: Why no need to lookup this bb in TAGE again during recovery?
+        // A: entry_pcw / ghr / phr have not changed (they only update after a full canonical sub-block), so another lookup
+        // would just yield the same provider and spurious early exit.
 
         const b8 base_weak      = (base_sc == SC_WN) || (base_sc == SC_WT);
         const b8 provider_weak  = provider_ci   ? sc3_weak(provider_e->ctr) : base_weak;
@@ -1438,42 +1472,45 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb)
     #undef USE_HCPRED
 }
 
-void bb_tage_update(struct bb_tage *t, const struct basic_block *bb)
+void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
-    if (bb->nbranches == 0)
-        return;
-
+    const pc_t align_mask = mask_from_nbits(btb_sb_shape->align_nbits);
     u64 ghr = bb->ghr;
     u64 phr = bb->phr;
-    pc_t entry_pcw = bb->entry_pcw;
 
-    const u64 ncond_branches= bb->nbranches - !bb->b_infos[bb->nbranches-1].cond;
-    const pc_t align_mask   = mask_from_nbits(t->bb_align_nbits);
-    for (u64 i = 0; i < ncond_branches;) {
-        const pc_t line_pcw = bb->b_infos[i].pcw & ~align_mask;
-        struct basic_block sub_bb = {
-            .entry_pcw  = max(entry_pcw, line_pcw),
-            .nbranches  = 0,
-            .b_infos    = &bb->b_infos[i],
-            .ghr        = ghr,
-            .phr        = phr
-        };
+    struct basic_block sub_bb = *bb;
+    sub_bb.nbranches = 0;
+    pc_t curr_line_pcw = bb->entry_pcw & ~align_mask;
 
-        // extend bb until out of branches, slots full, or next branch is in another line
-        do {
-            const struct branch_info *b_info = &bb->b_infos[i++];
-            ++sub_bb.nbranches;
+    for (u64 i = 0; i < bb->nbranches; ++i) {
+        const struct branch_info *b_info = &bb->b_infos[i];
+        const pc_t next_pcw     = b_info->pcw;
+        const pc_t next_line_pcw= next_pcw & ~align_mask;
+
+        const b8 new_line   = next_line_pcw     != curr_line_pcw;       // rule 1
+        const b8 slots_full = sub_bb.nbranches  >= btb_sb_shape->nbranch_slots; // rule 2
+        if (new_line || slots_full) { // close sub-block
+            if (sub_bb.nbranches > 0)
+                bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
+            sub_bb = (struct basic_block) {
+                .entry_pcw  = new_line ? next_line_pcw : next_pcw,
+                .nbranches  = 0,
+                .b_infos    = b_info,
+                .ghr        = ghr,
+                .phr        = phr
+            };
+            curr_line_pcw = next_line_pcw;
+        }
+
+        ++sub_bb.nbranches; // an uncond takes a slot too
+        if (b_info->cond) {
             ghr = (ghr << 1) | b_info->take;
             phr = (phr << 1) | (b_info->pcw & 1);
-            entry_pcw = b_info->pcw + 1;
-        } while (
-            (i < ncond_branches)
-        &&  (sub_bb.nbranches < t->bb_nbranch_slots)
-        &&  ((bb->b_infos[i].pcw & ~align_mask) == line_pcw)
-        );
-
-        bb_tage_update_inner(t, &sub_bb);
+        }
     }
+
+    if (sub_bb.nbranches > 0)
+        bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
 }
 
 int main(int argc, char **argv)
@@ -1563,6 +1600,16 @@ int main(int argc, char **argv)
 
     struct gshare gshare_classic= gshare_init(persist, 10, 10);
     struct gshare gshare_fold   = gshare_init(persist, 10, 32);
+
+    struct sub_block_shape btb_sb_shape = {
+        .align_nbits    = 4, // log2(64B / (4B/word)) = 4
+        .nbranch_slots  = 3
+    };
+    {
+        __Assert(btb_sb_shape.align_nbits   <= PCW_NBITS);
+        __Assert(btb_sb_shape.nbranch_slots > 0);
+        __Assert(btb_sb_shape.nbranch_slots <= (1 << btb_sb_shape.align_nbits)); // a bb can only fill 1 << align_nbits branch slots
+    }
 
     struct tage     tage    = {0};
     struct bb_tage  bb_tage = {0};
@@ -1739,7 +1786,7 @@ int main(int argc, char **argv)
         const b8 close_bb = b_info->take || (i+1) == hist.nbranches; // bb closest here: taken or last branch in trace
         if (close_bb) {
             // all bb-based predictors update now
-            bb_tage_update(&bb_tage, &open_bb);
+            bb_tage_update(&bb_tage, &open_bb, &btb_sb_shape);
         }
 
         // update global state
