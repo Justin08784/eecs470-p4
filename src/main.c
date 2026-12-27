@@ -54,6 +54,8 @@ Non-bullshit takes:
 - Seznec's code: https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
 
 - per-thread history replay for DSE
+
+- n-ahead, bb-based simple predictors (e.g. gshare, bimodal) could be cheaper than TAGE
 */
 
 #define ARENA_IMPLEMENTATION
@@ -1035,8 +1037,8 @@ struct basic_block {
 };
 
 struct sub_block_shape {
-    const u64 align_nbits;
-    const u64 nbranch_slots;
+    u64 align_nbits;
+    u64 nbranch_slots;
 
     // @Note: these parameters break up basic blocks into canonical sub-blocks according to two rules:
     // 1. end alignment: a block that spans an alignment boundary must split into two sub-blocks joined at that boundary
@@ -1133,7 +1135,8 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     {
         struct bb_tage_entry *e = tage.entries;
         for (u64 nbase_slots = nentries_per_c; nbase_slots--; ++e)
-            e->sc = SC_WN;
+            e->sc = SC_WT;
+            // e->sc = SC_WN;
         for (u64 ntc_slots = nentries_per_c*ntagged_components; ntc_slots--; ++e)
             e->ctr= SC3_WT;
     }
@@ -1318,24 +1321,24 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
         // A: entry_pcw / ghr / phr have not changed (they only update after a full canonical sub-block), so another lookup
         // would just yield the same provider and spurious early exit.
 
+        // recovery policy 1: predict fallthrough (naive)
+        // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
+
+        // recovery policy 2:
+        // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
+        // 1. If S is nonempty with longest-history member m:
+        // a) if m predicts an exit after X, predict exit there
+        // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
+        // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
+        // 3. if none exists, predict fallthrough
+        // 4. if the exit condition is still not known repeat at 1.
+
         const b8 base_weak      = (base_sc == SC_WN) || (base_sc == SC_WT);
         const b8 provider_weak  = provider_ci   ? sc3_weak(provider_e->ctr) : base_weak;
         const b8 alt_weak       = alt_ci        ? sc3_weak(alt_e->ctr)      : base_weak;
 
         pc_t guess_end_pcw = pred_end_pcw;
         do {
-            // recovery policy 1: predict fallthrough (naive)
-            // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
-
-            // recovery policy 2:
-            // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
-            // 1. If S is nonempty with longest-history member m:
-            // a) if m predicts an exit after X, predict exit there
-            // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
-            // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
-            // 3. if none exists, predict fallthrough
-            // 4. if the exit condition is still not known repeat at 1.
-
             const pc_t x_pcw = guess_end_pcw;
             b8 guess_backward = 1; // S is empty, or m is a weak not-taken
             guess_end_pcw = next_line_pcw;// 3.
@@ -1511,8 +1514,184 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
         bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
 }
 
-void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
+struct ahead_queue_el {
+    // struct bb_tage_entry lookup[MAX_NCOMPONENTS][1<<LOG2_MAX_NFULL_CODES];
+    struct bb_tage_entry *lookup; // lookup[ncomponents][nfull_codes];
+    u64 *idx; // idx[ncomponents];
+    u64 *tag; // tag[ncomponents];
+
+    // answer key
+    struct basic_block real_sb;
+};
+
+struct ahead_queue {
+    u64 head;
+    u64 tail;
+    u64 depth;      // must be pow2
+    u64 log2_depth; // must be pow2
+    struct ahead_queue_el *els;
+
+    // u64 age;    // in canonical sub-block cycles (assuming we get a canonical sb per cycle)
+};
+struct _ahead_bb_tage_config {
+    struct _tage_config tage_cfg;
+    struct sub_block_shape sb_shape;
+    const u64 ahead_ncycles;
+};
+
+struct ahead_bb_tage {
+    // parameters
+    u64 ntagged_components;
+    u64 idx_nbits;
+    u64 path_nbits;     // path history bits folded into the index (16 in the 2006 paper)
+    u64 u_reset_period; // conditional branches between u-column resets (256K in the 2006 paper)
+
+    struct sub_block_shape sb_shape;
+    u64 ahead_ncycles;
+    // u64 select_ncycles; // not really used except in setup
+    // u64 lookup_ncycles; // not really used except in setup
+
+    // states
+    struct tage_table_md *table_mds;// @Note: index 0 is base (ignored)
+    struct bb_tage_entry *entries;  // @Note: base entries ignore their tags (base is the only untagged component) and ctr (use 2-bit sc instead)
+
+    i8  use_alt_on_na;  // 4-bit signed counter: >= 0 means use altpred on newly allocated entries
+    u64 u_tick;         // conditional branches seen, for the u reset
+    u64 rng;            // xorshift state for allocation choice
+
+    u64 nflushes;
+    u64 ndecode_resteers;
+
+    // scratch
+    // u64 *_tag;
+    // struct bb_tage_entry **_ti_entries;
+    struct bb_tage_entry **_lookup_ti_entries;
+    struct bb_tage_entry **_update_ti_entries;
+
+    // ahead queue
+    struct ahead_queue q;
+};
+
+struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_tage_config *cfg)
 {
+    struct ahead_bb_tage tage = {0};
+
+    const struct _tage_config *tage_cfg = &cfg->tage_cfg;
+
+    const u64 idx_nbits         = tage_cfg->idx_nbits;
+    const u64 path_nbits        = tage_cfg->path_nbits;
+    const u64 *tc_Ls            = tage_cfg->tc_Ls_array.start;
+    const u64 ntagged_components= tage_cfg->tc_Ls_array.len;
+    const u64 ncomponents   = ntagged_components+1;
+    __Assert(ntagged_components > 0);
+    __Assert(mask_fits_u64(ncomponents)); // establish assumption
+    __Assert(idx_nbits <= PCW_NBITS);
+    __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
+    __Assert(path_nbits         <= 2*idx_nbits); // path_fold folds once
+
+    tage.ntagged_components = ntagged_components;
+    tage.idx_nbits          = idx_nbits;
+    tage.path_nbits         = path_nbits;
+    tage.u_reset_period     = 1 << 18;
+
+    // // lookup -> select -> pred
+    // const u64 select_ncycles= 1;
+    // const u64 lookup_ncycles= 2;
+    // __Assert((select_ncycles + lookup_ncycles) >= 1);
+    // const u64 ahead_ncycles = lookup_ncycles + select_ncycles - 1; // = 0 reduces to bb_tage
+    //     // ahead_ncycles = 0 := predict the current block
+    //     // ahead_ncycles = 1 := predict the next block (1 block outcome, current, unknown)
+    //     // ahead_ncycles = n := predict n blocks into the future (n block outcomes unknown)
+    const u64 ahead_ncycles= cfg->ahead_ncycles;
+    tage.ahead_ncycles = cfg->ahead_ncycles;
+
+    const struct sub_block_shape *sb_shape = &cfg->sb_shape;
+    tage.sb_shape = cfg->sb_shape;
+    const u64 nsb_codes = sb_shape->nbranch_slots + 1;
+    u64 nfull_codes = 1;
+    for (u64 left = ahead_ncycles; left--;)
+        nfull_codes *= nsb_codes;
+
+    {
+        struct ahead_queue *q = &tage.q;
+        const u64 queue_depth       = rup_pow2(ahead_ncycles+1);
+        const u64 log2_queue_depth  = __builtin_ctzll(rup_pow2(ahead_ncycles));
+        q->depth = queue_depth;
+        q->log2_depth = log2_queue_depth;
+        q->head = 0;
+        q->tail = 0;
+        q->els = arena_push_array(a, q->els, queue_depth);
+
+        struct bb_tage_entry *lookup_base = arena_push_array(a, lookup_base, queue_depth*ncomponents*nfull_codes);
+        u64 *idx_base = arena_push_array(a, idx_base, queue_depth*ncomponents);
+        u64 *tag_base = arena_push_array(a, tag_base, queue_depth*ncomponents);
+        for (u64 i = 0; i < queue_depth; ++i) {
+            q->els[i].idx   = idx_base;
+            q->els[i].tag   = tag_base;
+            q->els[i].lookup= lookup_base;
+            lookup_base += ncomponents*nfull_codes;
+            idx_base    += ncomponents;
+            tag_base    += ncomponents;
+        }
+    }
+
+    const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
+    const u64 ntotal_entries    = nentries_per_c * ncomponents;
+    tage.entries = arena_push_array(a, tage.entries, ntotal_entries);
+    {
+        struct bb_tage_entry *e = tage.entries;
+        for (u64 nbase_slots = nentries_per_c; nbase_slots--; ++e)
+            e->sc = SC_WT;
+            // e->sc = SC_WN;
+        for (u64 ntc_slots = nentries_per_c*ntagged_components; ntc_slots--; ++e)
+            e->ctr= SC3_WT;
+    }
+
+    tage.table_mds= arena_push_array(a, tage.table_mds, ncomponents);
+    for (u64 ci = 1; ci < ncomponents; ++ci) {
+        tage.table_mds[ci] = (struct tage_table_md) {
+            .L          = tc_Ls[ci-1],
+            .tag_nbits  = idx_nbits, // @Todo: this can be configurable per table/component
+            .fi         = 0,
+            .ft0        = 0,
+            .ft1        = 0
+        };
+        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= PC_STORAGE_NBITS); // ft1 width >= 1
+    }
+    __Assert(tage.table_mds[ncomponents-1].L <= 64); // GH_LEN
+
+    tage.use_alt_on_na  = 0; // weakly prefer
+    tage.u_tick         = 0;
+    tage.rng            = XORSHIFT64_INITIAL;
+    tage.nflushes       = 0;
+
+    // tage._tag = arena_push_array(a, tage._tag, ncomponents);
+    // tage._ti_entries = arena_push_array(a, tage._ti_entries, ncomponents);
+    return tage;
+}
+
+// @Idea:
+// - outcome continuation cache. cache[hash(pcw, ghr/phr[n:])] -> next few outcomes to avoid reading entire
+// possible outcome rectangle for power (c.f. way prediction; read about Cai 2025's approach too)
+void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_block *bb)
+{
+    // @Todo: Stop with this stupid sb_code_nbits pow2 alignment bullshit. Just store the full row contiguosly
+
+    const struct sub_block_shape *sb_shape = &t->sb_shape;
+    const u64 nsb_codes = sb_shape->nbranch_slots + 1;
+        // e.g. if nbranch_slots = 3, codes = [0..3], where:
+        //  - 0 ≤ i < 3 := exit (take) at branch slot i
+        //  - i = 3     := fallthrough
+    const u64 ahead_ncycles = t->ahead_ncycles;
+    u64 nfull_codes = 1;
+    for (u64 left = ahead_ncycles; left--;)
+        nfull_codes *= nsb_codes;
+
+    struct ahead_queue *q = &t->q;
+    const u64 queue_depth = q->depth;
+    struct ahead_queue_el *pull = &q->els[q->head & mask_from_nbits(q->log2_depth)];
+    struct ahead_queue_el *push = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
+
     // @Todo: worthwhile optimizations (slop)
     // - add loop predictor
     // - if the prediction comes from a base entry that has never been trained, exit at the first backward branch instead of predicting "no exit".
@@ -1520,13 +1699,13 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
     // - two allocations per flush: when a flush allocates an entry, also allocate a second one at least two tables higher. A branch that needs long
     // history then gets there in fewer flushes.
 
-    __Assert(bb->nbranches > 0);
+    // __Assert(bb->nbranches > 0);
     const struct branch_info *last_branch = &bb->b_infos[bb->nbranches-1];
     const u64 ncond_branches = bb->nbranches - !last_branch->cond;
-    if (ncond_branches == 0)
-        return;
+    // if (ncond_branches == 0)
+    //     return;
     const struct branch_info *last_cond_branch = &bb->b_infos[ncond_branches-1];
-    const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(btb_sb_shape->align_nbits);
+    const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(sb_shape->align_nbits);
 
     const pc_t entry_pcw = bb->entry_pcw;
     const u64 phr = bb->phr;
@@ -1545,19 +1724,42 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
         u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, ci);
-        u64 idx = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        u64 push_idx    = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        push->idx[ci]   = push_idx;
 
         // @Note: unsure if this tag hash actually improves accuracy (consider dropping)
-        t->_tag[ci] = (entry_pcw ^ ti->ft0 ^ (ti->ft1 << 1))  & mask_from_nbits(ti->tag_nbits);
-        // t->_tag[ci] = entry_pcw & mask_from_nbits(ti->tag_nbits);
+        push->tag[ci]   = (entry_pcw ^ ti->ft0 ^ (ti->ft1 << 1))            & mask_from_nbits(ti->tag_nbits);
+        // push->tag[ci]   = entry_pcw & mask_from_nbits(ti->tag_nbits);
 
-        t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + idx];
+        memcpy(&push->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push_idx], nfull_codes*sizeof(*push->lookup));
+
+        // t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + idx];
     }
     // base is indexed by raw pcw
-    t->_ti_entries[0]   = &t->entries[entry_pcw & mask_from_nbits(idx_nbits)];
+    push->idx[0] = entry_pcw & mask_from_nbits(idx_nbits);
+    memcpy(push->lookup, &t->entries[push->idx[0]], nfull_codes*sizeof(*push->lookup));
+    push->real_sb = *bb;
+    ++q->tail;
+    // t->_ti_entries[0]   = &t->entries[entry_pcw & mask_from_nbits(idx_nbits)];
 
-    u64 *tag = t->_tag;
-    struct bb_tage_entry **ti_entries = t->_ti_entries;
+    const u64 used = q->tail - q->head;
+    __Assert(used <= (ahead_ncycles+1));
+    if (used < (ahead_ncycles+1))
+        goto UPDATE_HISTORY;
+    ++q->head;
+
+    u64 full_code = 6969; // @Fixme: compute this for real from past real_sb's
+    for (u64 ci = 0; ci < ncomponents; ++ci) {
+        t->_lookup_ti_entries[ci] = &pull->lookup   [ci*nfull_codes     + full_code];
+        t->_update_ti_entries[ci] = &t->entries     [ci*nentries_per_c  + pull->idx[ci] + full_code];
+    }
+
+    // u64 *tag = t->_tag;
+    // struct bb_tage_entry **ti_entries = t->_ti_entries;
+    u64 *idx = pull->idx;
+    u64 *tag = pull->tag;
+    struct bb_tage_entry **lookup_ti_entries = t->_lookup_ti_entries;
+    struct bb_tage_entry **update_ti_entries = t->_update_ti_entries;
 
     // 1. lookup phase
     u64 provider_ci = 0;
@@ -1566,7 +1768,7 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
     u64 hcpred_ci   = 0;
 #endif
     for (u64 ci = ncomponents-1; ci >= 1; --ci) {
-        const struct bb_tage_entry *e = ti_entries[ci];
+        const struct bb_tage_entry *e = lookup_ti_entries[ci];
         if (e->vld && tag[ci] == e->tag) {
             // hit
             if (provider_ci && !alt_ci)
@@ -1580,28 +1782,28 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         }
     }
 
-    struct bb_tage_entry *alt_e        = ti_entries[alt_ci];
-    struct bb_tage_entry *provider_e   = ti_entries[provider_ci];
+    struct bb_tage_entry *alt_e        = lookup_ti_entries[alt_ci];
+    struct bb_tage_entry *provider_e   = lookup_ti_entries[provider_ci];
 
-    const u8 base_sc    = ti_entries[0]->sc;
-    const b8 base_pred  = scn_take(base_sc, 2);
+    u8 base_sc    = lookup_ti_entries[0]->sc;
+    b8 base_pred  = scn_take(base_sc, 2);
 
-    const pc_t provider_woff= provider_e->woff;
-    const b8 provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
-    const b8 is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
+    pc_t provider_woff= provider_e->woff;
+    b8 provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
+    b8 is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
 
-    const pc_t alt_woff = alt_e->woff;
-    const b8 alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
-    const b8 alt_over_na= sscn_take(t->use_alt_on_na);
+    pc_t alt_woff = alt_e->woff;
+    b8 alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
+    b8 alt_over_na= sscn_take(t->use_alt_on_na);
 #ifdef USE_HCPRED
-    const pc_t hcpred_woff  = ti_entries[hcpred_ci]->woff;
-    const b8 hcpred_pred    = hcpred_ci ? scn_take(ti_entries[hcpred_ci]->ctr, 3) : base_pred;
-    const pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
-    const b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
-    // const b8 pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
+    pc_t hcpred_woff  = lookup_ti_entries[hcpred_ci]->woff;
+    b8 hcpred_pred    = hcpred_ci ? scn_take(lookup_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
+    pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
+    b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
+    // b8 pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
 #else
-    const pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
-    const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+    pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
+    b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
 #endif
 
     // 2. update phase
@@ -1612,8 +1814,8 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
     // else (fallthrough), sentinel (pcw of first insn of contiguously next line)
     // @Note: if predicted exit is not actually a branch in BTB (could happen due to multiple
     // lines aliasing to same TAGE entry), it will be treated as fallthrough
-    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(btb_sb_shape->align_nbits);
-    const pc_t next_line_pcw= line_pcw + (1 << btb_sb_shape->align_nbits);
+    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(sb_shape->align_nbits);
+    const pc_t next_line_pcw= line_pcw + (1 << sb_shape->align_nbits);
     const pc_t real_end_pcw = take ? last_cond_branch->pcw : next_line_pcw;
     pc_t pred_end_pcw       = next_line_pcw;
     pc_t provider_end_pcw   = next_line_pcw;
@@ -1632,11 +1834,11 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
 #endif
     }
 
-    const b8 pred_right     = pred_end_pcw      == real_end_pcw;
-    const b8 provider_right = provider_end_pcw  == real_end_pcw;
-    const b8 alt_right      = alt_end_pcw       == real_end_pcw;
+    b8 pred_right       = pred_end_pcw      == real_end_pcw;
+    b8 provider_right   = provider_end_pcw  == real_end_pcw;
+    b8 alt_right        = alt_end_pcw       == real_end_pcw;
 #ifdef USE_HCPRED
-    const b8 hcpred_right   = hcpred_end_pcw    == real_end_pcw;
+    b8 hcpred_right     = hcpred_end_pcw    == real_end_pcw;
 #endif
     t->nflushes += !pred_right;
 
@@ -1668,24 +1870,24 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         // A: entry_pcw / ghr / phr have not changed (they only update after a full canonical sub-block), so another lookup
         // would just yield the same provider and spurious early exit.
 
+        // recovery policy 1: predict fallthrough (naive)
+        // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
+
+        // recovery policy 2:
+        // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
+        // 1. If S is nonempty with longest-history member m:
+        // a) if m predicts an exit after X, predict exit there
+        // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
+        // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
+        // 3. if none exists, predict fallthrough
+        // 4. if the exit condition is still not known repeat at 1.
+
         const b8 base_weak      = (base_sc == SC_WN) || (base_sc == SC_WT);
         const b8 provider_weak  = provider_ci   ? sc3_weak(provider_e->ctr) : base_weak;
         const b8 alt_weak       = alt_ci        ? sc3_weak(alt_e->ctr)      : base_weak;
 
         pc_t guess_end_pcw = pred_end_pcw;
         do {
-            // recovery policy 1: predict fallthrough (naive)
-            // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
-
-            // recovery policy 2:
-            // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
-            // 1. If S is nonempty with longest-history member m:
-            // a) if m predicts an exit after X, predict exit there
-            // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
-            // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
-            // 3. if none exists, predict fallthrough
-            // 4. if the exit condition is still not known repeat at 1.
-
             const pc_t x_pcw = guess_end_pcw;
             b8 guess_backward = 1; // S is empty, or m is a weak not-taken
             guess_end_pcw = next_line_pcw;// 3.
@@ -1720,6 +1922,76 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
             t->nflushes += guess_end_pcw != real_end_pcw;
         } while (guess_end_pcw < real_end_pcw); // 4.
     }
+
+    // ok mb this is the actual update phase
+    // @Todo: put lookup-pred/update in separate scopes so the none of the variables can leak
+    provider_ci = 0;
+    alt_ci      = 0;
+#ifdef USE_HCPRED
+    hcpred_ci   = 0;
+#endif
+    for (u64 ci = ncomponents-1; ci >= 1; --ci) {
+        const struct bb_tage_entry *e = update_ti_entries[ci];
+        if (e->vld && tag[ci] == e->tag) {
+            // hit
+            if (provider_ci && !alt_ci)
+                alt_ci = ci;
+            if (!provider_ci)
+                provider_ci = ci;
+#ifdef USE_HCPRED
+            if (!hcpred_ci && !sc3_weak(e->ctr))
+                hcpred_ci = ci;
+#endif
+        }
+    }
+
+    alt_e       = lookup_ti_entries[alt_ci];
+    provider_e  = lookup_ti_entries[provider_ci];
+
+    base_sc    = lookup_ti_entries[0]->sc;
+    base_pred  = scn_take(base_sc, 2);
+
+    provider_woff= provider_e->woff;
+    provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
+    is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
+
+    alt_woff = alt_e->woff;
+    alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
+    alt_over_na= sscn_take(t->use_alt_on_na);
+#ifdef USE_HCPRED
+    hcpred_woff  = lookup_ti_entries[hcpred_ci]->woff;
+    hcpred_pred    = hcpred_ci ? scn_take(lookup_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
+    pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
+    pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
+    pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
+#else
+    pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
+    pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+#endif
+
+    pred_end_pcw    = next_line_pcw;
+    provider_end_pcw= next_line_pcw;
+    alt_end_pcw     = next_line_pcw;
+#ifdef USE_HCPRED
+    hcpred_end_pcw  = next_line_pcw;
+#endif
+    for (u64 i = 0; i < ncond_branches; ++i) {
+        // searching the (perfect) "BTB" for the supposed predicted exit
+        const pc_t pcw = bb->b_infos[i].pcw;
+        if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
+        if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
+        if (alt_pred        && (pcw == (line_pcw + alt_woff))       ) alt_end_pcw       = pcw;
+#ifdef USE_HCPRED
+        if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
+#endif
+    }
+
+    pred_right      = pred_end_pcw      == real_end_pcw;
+    provider_right  = provider_end_pcw  == real_end_pcw;
+    alt_right       = alt_end_pcw       == real_end_pcw;
+#ifdef USE_HCPRED
+    hcpred_right    = hcpred_end_pcw    == real_end_pcw;
+#endif
 
     // update provider
     if (provider_right) {
@@ -1765,7 +2037,7 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         {
             u64 useless_mask= 0; relies_on(mask_fits_u64(ncomponents)); // rely on assumption
             for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                useless_mask |= ((u64) (ti_entries[ci]->u == 0)) << ci;
+                useless_mask |= ((u64) (update_ti_entries[ci]->u == 0)) << ci;
             u64 kept_useless_mask = t->rng & useless_mask;
             xorshift64(&t->rng);
 
@@ -1777,7 +2049,7 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         }
 
         if (alloc_ci) {
-            *ti_entries[alloc_ci] = (struct bb_tage_entry) {
+            *update_ti_entries[alloc_ci] = (struct bb_tage_entry) {
                 .tag    = tag[alloc_ci],
                 .woff   = last_cond_branch_woff,
                 .ctr    = take ? SC3_WT : SC3_WN,
@@ -1788,10 +2060,11 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
         } else {
             // base predictor is never allocated, so ci == 0 means not found
             for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                --ti_entries[ci]->u;
+                --update_ti_entries[ci]->u;
         }
     }
 
+UPDATE_HISTORY:;
     // folded histories: shift in `take`, shift out the bit at age L-1
     u64 ghr = bb->ghr;
     for (u64 i = 0; i < ncond_branches; ++i) {
@@ -1820,9 +2093,10 @@ void ahead_bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb,
     #undef USE_HCPRED
 }
 
-void ahead_bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
+void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 {
-    const pc_t align_mask = mask_from_nbits(btb_sb_shape->align_nbits);
+    const struct sub_block_shape *sb_shape = &t->sb_shape;
+    const pc_t align_mask = mask_from_nbits(sb_shape->align_nbits);
     u64 ghr = bb->ghr;
     u64 phr = bb->phr;
 
@@ -1830,16 +2104,22 @@ void ahead_bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const
     sub_bb.nbranches = 0;
     pc_t curr_line_pcw = bb->entry_pcw & ~align_mask;
 
+    // @Todo: "bb" parameter in *_update_inner_* really should be renamed to "sb" for sub-block
+    // @Unsure: ignore sbs without branches? observe that bb_tage works this way; bb_tage_update_inner is only ever called on sbs
+    // with at least one conditional branch. but I don't think it matters because even if we do call inner on it, it will be
+    // a nop since our ghr and phr only shifts in conditional branches
+    // @Fixme: need to change this loop so it increments t->q.age on *ALL* canonical sub-blocks, including those without
+    // any conditional branches.
     for (u64 i = 0; i < bb->nbranches; ++i) {
         const struct branch_info *b_info = &bb->b_infos[i];
         const pc_t next_pcw     = b_info->pcw;
         const pc_t next_line_pcw= next_pcw & ~align_mask;
 
         const b8 new_line   = next_line_pcw     != curr_line_pcw;       // rule 1
-        const b8 slots_full = sub_bb.nbranches  >= btb_sb_shape->nbranch_slots; // rule 2
+        const b8 slots_full = sub_bb.nbranches  >= sb_shape->nbranch_slots; // rule 2
         if (new_line || slots_full) { // close sub-block
             if (sub_bb.nbranches > 0)
-                bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
+                ahead_bb_tage_update_inner(t, &sub_bb);
             sub_bb = (struct basic_block) {
                 .entry_pcw  = new_line ? next_line_pcw : next_pcw,
                 .nbranches  = 0,
@@ -1858,7 +2138,7 @@ void ahead_bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const
     }
 
     if (sub_bb.nbranches > 0)
-        ahead_bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
+        ahead_bb_tage_update_inner(t, &sub_bb);
 }
 
 int main(int argc, char **argv)
@@ -1961,6 +2241,7 @@ int main(int argc, char **argv)
 
     struct tage     tage    = {0};
     struct bb_tage  bb_tage = {0};
+    struct ahead_bb_tage  ahead_bb_tage = {0};
     {
         // u64 tc_Ls[] = {2, 4, 8, 16};
         // u64 tc_Ls[] = {4, 8, 16, 32};
@@ -2161,34 +2442,35 @@ int main(int argc, char **argv)
     printf("ninsns:     %8llu\n", cpu.ninsns);
     printf("  branches: %8llu\n", hist.nbranches);
     printf("    cond:   %8llu\n", hist.ncond);
-    printf("    uncond: %8llu\n", hist.nbranches-hist.ncond);
-    printf("      jalr: %8llu\n", hist.njalr);
-    printf("      ret:  %8llu\n", hist.nhint_ret);
-    printf("      call: %8llu\n", hist.nhint_call);
-    printf("\n");
-    const u64 btb_nbad  = btb.stats[0b110] + btb.stats[0b100] + btb.stats[0b101];
-    const u64 btb_ngood = hist.nbranches - btb_nbad;
-    const u64 btb_ntake = btb.stats[0b100] + btb.stats[0b110] + btb.stats[0b111]; // number taken, not not-taken
-    printf("btb:take_acc:      %.2lf%%\n", 100.0 * (f64)btb.stats[0b111] / (f64)btb_ntake);
-    printf("    good_rate:     %.2lf%%\n", 100.0 * ((f64)btb_ngood / (f64)hist.nbranches));
-    printf("    warm_take_acc: %.2lf%% (%llu cold misses excluded)\n", 100.0 * (f64)btb.stats[0b111] / ((f64)btb_ntake - ncold_target_misses), ncold_target_misses);
-    printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)hist.nbranches - ncold_target_misses)));
-    printf("\n");
-    printf("always_take:    %llu\n", always_take_nflushes);
-    printf("always_ntake:   %llu\n", always_ntake_nflushes);
-    printf("bimodal:        %llu\n", bimodal.nflushes);
-    printf("gshare_classic: %llu\n", gshare_classic.nflushes);
-    printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
-    printf("tage:           %llu\n", tage.nflushes);
-    printf("bb_tage:        %llu\n", bb_tage.nflushes);
-    printf("tage_sc:        %llu (%llu bits)\n", tage_sc.nflushes, tage_sc_storage_bits(&tage_sc));
+    // printf("    uncond: %8llu\n", hist.nbranches-hist.ncond);
+    // printf("      jalr: %8llu\n", hist.njalr);
+    // printf("      ret:  %8llu\n", hist.nhint_ret);
+    // printf("      call: %8llu\n", hist.nhint_call);
+    // printf("\n");
+    // const u64 btb_nbad  = btb.stats[0b110] + btb.stats[0b100] + btb.stats[0b101];
+    // const u64 btb_ngood = hist.nbranches - btb_nbad;
+    // const u64 btb_ntake = btb.stats[0b100] + btb.stats[0b110] + btb.stats[0b111]; // number taken, not not-taken
+    // printf("btb:take_acc:      %.2lf%%\n", 100.0 * (f64)btb.stats[0b111] / (f64)btb_ntake);
+    // printf("    good_rate:     %.2lf%%\n", 100.0 * ((f64)btb_ngood / (f64)hist.nbranches));
+    // printf("    warm_take_acc: %.2lf%% (%llu cold misses excluded)\n", 100.0 * (f64)btb.stats[0b111] / ((f64)btb_ntake - ncold_target_misses), ncold_target_misses);
+    // printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)hist.nbranches - ncold_target_misses)));
+    // printf("\n");
+    // printf("always_take:    %llu\n", always_take_nflushes);
+    // printf("always_ntake:   %llu\n", always_ntake_nflushes);
+    // printf("bimodal:        %llu\n", bimodal.nflushes);
+    // printf("gshare_classic: %llu\n", gshare_classic.nflushes);
+    // printf("gshare_fold:    %llu\n", gshare_fold.nflushes);
+    // printf("tage:           %llu\n", tage.nflushes);
+    // printf("bb_tage:        %llu\n", bb_tage.nflushes);
+    // printf("tage_sc:        %llu (%llu bits)\n", tage_sc.nflushes, tage_sc_storage_bits(&tage_sc));
 
-    // printf("always_take:    %.2lf%%\n",             100.0*(f64)always_take_nflushes     / (f64)hist.ncond);
-    // printf("always_ntake:   %.2lf%%\n",             100.0*(f64)always_ntake_nflushes    / (f64)hist.ncond);
-    // printf("bimodal:        %.2lf%%\n",             100.0*(f64)bimodal.nflushes         / (f64)hist.ncond);
-    // printf("gshare_classic: %.2lf%%\n",             100.0*(f64)gshare_classic.nflushes  / (f64)hist.ncond);
+    printf("always_take:    %.2lf%%\n",             100.0*(f64)always_take_nflushes     / (f64)hist.ncond);
+    printf("always_ntake:   %.2lf%%\n",             100.0*(f64)always_ntake_nflushes    / (f64)hist.ncond);
+    printf("bimodal:        %.2lf%%\n",             100.0*(f64)bimodal.nflushes         / (f64)hist.ncond);
+    printf("gshare_classic: %.2lf%%\n",             100.0*(f64)gshare_classic.nflushes  / (f64)hist.ncond);
     // printf("gshare_fold:    %.2lf%%\n",             100.0*(f64)gshare_fold.nflushes     / (f64)hist.ncond);
-    // printf("tage:           %.2lf%%\n",             100.0*(f64)tage.nflushes            / (f64)hist.ncond);
-    // printf("tage_sc:        %.2lf%% (%llu bits)\n", 100.0*(f64)tage_sc.nflushes         / (f64)hist.ncond, tage_sc_storage_bits(&tage_sc));
+    printf("tage:           %.2lf%%\n",             100.0*(f64)tage.nflushes            / (f64)hist.ncond);
+    printf("bb_tage:        %.2lf%%\n",             100.0*(f64)bb_tage.nflushes         / (f64)hist.ncond);
+    printf("tage_sc:        %.2lf%% (%llu bits)\n", 100.0*(f64)tage_sc.nflushes         / (f64)hist.ncond, tage_sc_storage_bits(&tage_sc));
 
 }
