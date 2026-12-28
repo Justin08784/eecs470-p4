@@ -326,6 +326,14 @@ struct insn_info {
     struct branch_info branch_info;
 };
 
+struct trace_info {
+    // @Todo: add non-branch specific fields... eventually...
+    u64 nexecs;         // 0 means never executed
+    u64 ntakes;         // 0 means never taken
+    u64 first_exec_idx; // into hist.b_infos; valid iff nexecs > 0
+    u64 first_take_idx; // into hist.b_infos; valid iff ntakes > 0
+};
+
 void step(struct cpu *cpu, struct insn_info *insn_info)
 {
     #define is_link(reg)    ((reg) == 1 || (reg) == 5)
@@ -1172,7 +1180,7 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     return tage;
 }
 
-void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
+void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
     // @Todo: worthwhile optimizations (slop)
     // - add loop predictor
@@ -1181,7 +1189,8 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
     // - two allocations per flush: when a flush allocates an entry, also allocate a second one at least two tables higher. A branch that needs long
     // history then gets there in fewer flushes.
 
-    __Assert(bb->nbranches > 0);
+    if (bb->nbranches == 0)
+        return;
     const struct branch_info *last_branch = &bb->b_infos[bb->nbranches-1];
     const u64 ncond_branches = bb->nbranches - !last_branch->cond;
     if (ncond_branches == 0)
@@ -1480,47 +1489,6 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
     #undef USE_HCPRED
 }
 
-void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
-{
-    const pc_t align_mask = mask_from_nbits(btb_sb_shape->align_nbits);
-    u64 ghr = bb->ghr;
-    u64 phr = bb->phr;
-
-    struct basic_block sub_bb = *bb;
-    sub_bb.nbranches = 0;
-    pc_t curr_line_pcw = bb->entry_pcw & ~align_mask;
-
-    for (u64 i = 0; i < bb->nbranches; ++i) {
-        const struct branch_info *b_info = &bb->b_infos[i];
-        const pc_t next_pcw     = b_info->pcw;
-        const pc_t next_line_pcw= next_pcw & ~align_mask;
-
-        const b8 new_line   = next_line_pcw     != curr_line_pcw;       // rule 1
-        const b8 slots_full = sub_bb.nbranches  >= btb_sb_shape->nbranch_slots; // rule 2
-        if (new_line || slots_full) { // close sub-block
-            if (sub_bb.nbranches > 0)
-                bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
-            sub_bb = (struct basic_block) {
-                .entry_pcw  = new_line ? next_line_pcw : next_pcw,
-                .nbranches  = 0,
-                .b_infos    = b_info,
-                .ghr        = ghr,
-                .phr        = phr
-            };
-            curr_line_pcw = next_line_pcw;
-        }
-
-        ++sub_bb.nbranches; // an uncond takes a slot too
-        if (b_info->cond) {
-            ghr = (ghr << 1) | b_info->take;
-            phr = (phr << 1) | (b_info->pcw & 1);
-        }
-    }
-
-    if (sub_bb.nbranches > 0)
-        bb_tage_update_inner(t, &sub_bb, btb_sb_shape);
-}
-
 struct ahead_queue_el {
     // struct bb_tage_entry lookup[MAX_NCOMPONENTS][1<<LOG2_MAX_NFULL_CODES];
     struct bb_tage_entry *lookup; // lookup[ncomponents][nfull_codes];
@@ -1680,7 +1648,7 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
 // @Idea:
 // - outcome continuation cache. cache[hash(pcw, ghr/phr[n:])] -> next few outcomes to avoid reading entire
 // possible outcome rectangle for power (c.f. way prediction; read about Cai 2025's approach too)
-void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_block *bb)
+void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 {
     const struct sub_block_shape *sb_shape = &t->sb_shape;
     const u64 nsb_codes = sb_shape->nbranch_slots + 1;
@@ -2102,26 +2070,50 @@ UPDATE_HISTORY:;
     #undef USE_HCPRED
 }
 
-void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
+struct basic_block_trace {
+    const struct basic_block *bbs;
+    const u64 nbbs;
+};
+
+// assumes starting address pc is 0
+// @Todo: need to audit
+struct basic_block_trace write_bb_trace(
+    struct arena *a,
+    const struct branch_info *b_infos,
+    u64 nb_infos,
+    const struct sub_block_shape *sb_shape
+)
 {
-    const struct sub_block_shape *sb_shape = &t->sb_shape;
+    static const struct sub_block_shape full_bb_shape = {
+        .align_nbits    = PCW_NBITS,
+        .nbranch_slots  = UINT64_MAX
+    };
+
+    struct basic_block *bbs = arena_align(a, __alignof__(*bbs));
+    u64 nbbs = 0;
+
+    if (!sb_shape) {
+        // no sub-block constraints, just walk full bbs
+        sb_shape = &full_bb_shape;
+    }
+
     const pc_t align_mask = mask_from_nbits(sb_shape->align_nbits);
-    u64 ghr = bb->ghr;
-    u64 phr = bb->phr;
+    struct basic_block open = {.b_infos=b_infos};
+    pc_t curr_line_pcw = 0;
+    u64 ghr = 0;
+    u64 phr = 0;
 
-    struct basic_block sub_bb = *bb;
-    sub_bb.nbranches = 0;
-    pc_t curr_line_pcw = bb->entry_pcw & ~align_mask;
+    for (u64 i = 0; i < nb_infos; ++i) {
+        const struct branch_info *b_info = &b_infos[i];
 
-    // @Todo: "bb" parameter in *_update_inner_* really should be renamed to "sb" for sub-block
-    for (u64 i = 0; i < bb->nbranches; ++i) {
-        const struct branch_info *b_info = &bb->b_infos[i];
-
-        // rule 1: close the open sub-block, then every branch-less line before this branch
+        // 1. close blocks that cannot hold b_info (ghr/phr exclude b_info)
+        // sub-block rule 1 (line boundary): close the open sub-block, then every branch-less line before this branch
         while (curr_line_pcw != (b_info->pcw & ~align_mask)) {
-            ahead_bb_tage_update_inner(t, &sub_bb);
+            *(struct basic_block *)arena_push_one(a, bbs) = open;
+            ++nbbs;
+
             curr_line_pcw += align_mask + 1;
-            sub_bb = (struct basic_block) {
+            open = (struct basic_block) {
                 .entry_pcw  = curr_line_pcw,
                 .nbranches  = 0,
                 .b_infos    = b_info,
@@ -2130,10 +2122,12 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
             };
         }
 
-        // rule 2
-        if (sub_bb.nbranches >= sb_shape->nbranch_slots) {
-            ahead_bb_tage_update_inner(t, &sub_bb);
-            sub_bb = (struct basic_block) {
+        // sub-block rule 2 (slots full)
+        if (open.nbranches >= sb_shape->nbranch_slots) {
+            *(struct basic_block *)arena_push_one(a, bbs) = open;
+            ++nbbs;
+
+            open = (struct basic_block) {
                 .entry_pcw  = b_info->pcw,
                 .nbranches  = 0,
                 .b_infos    = b_info,
@@ -2142,14 +2136,36 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
             };
         }
 
-        ++sub_bb.nbranches; // an uncond takes a slot too
+        // 2. add b_info to the open block, then to the history
+        ++open.nbranches; // an uncond takes a slot too
         if (b_info->cond) {
             ghr = (ghr << 1) | b_info->take;
             phr = (phr << 1) | (b_info->pcw & 1);
         }
+
+        // 3. a taken b_info ends its block; the next starts at the target (ghr/phr include b_info)
+        if (b_info->take) {
+            *(struct basic_block *)arena_push_one(a, bbs) = open;
+            ++nbbs;
+
+            open = (struct basic_block) {
+                .entry_pcw  = b_info->targetw,
+                .nbranches  = 0,
+                .b_infos    = b_info + 1,
+                .ghr        = ghr,
+                .phr        = phr
+            };
+            curr_line_pcw = b_info->targetw & ~align_mask;
+        }
     }
 
-    ahead_bb_tage_update_inner(t, &sub_bb); // never empty: it holds the last branch
+    // the trace ended on a not-taken branch
+    if (open.nbranches > 0) {
+        *(struct basic_block *)arena_push_one(a, bbs) = open;
+        ++nbbs;
+    }
+
+    return (struct basic_block_trace) {.bbs=bbs, .nbbs=nbbs};
 }
 
 int main(int argc, char **argv)
@@ -2175,6 +2191,11 @@ int main(int argc, char **argv)
         __Assert(fread(cpu.mem, sizeof(*cpu.mem), BIN_NBYTES, bin_file) == BIN_NBYTES);
     }
 
+    // @Consider initializing t_infos as hash(pcw) to conserve memory
+    struct trace_info *t_infos  = arena_push_array(persist, t_infos, BIN_NWORDS);
+    // u64 *branches_seen          = bitvector_push(persist, div_rup(BIN_NWORDS, 64)); // branches encountered in execution so far; bitvector indexed by word
+    // u64 ncold_target_misses     = 0;
+
     struct branch_history {
         u64 nbranches;
         struct branch_info *b_infos;
@@ -2189,39 +2210,43 @@ int main(int argc, char **argv)
         .b_infos    = arena_align(persist, __alignof__(*hist.b_infos))
     };
 
+    /* @WARNING: do not allocate to persist until the step loop ends */
+
     for (struct insn_info insn_info; cpu.ninsns < max_ninsns && !cpu.halt;) {
         step(&cpu, &insn_info);
 
         if (insn_info.is_branch) {
+            const struct branch_info *b_info = &insn_info.branch_info;
+
+            struct trace_info *dst = &t_infos[b_info->pcw];
+            if (dst->nexecs == 0)
+                dst->first_exec_idx = hist.nbranches;
+            if (dst->ntakes == 0 && b_info->take)
+                dst->first_take_idx = hist.nbranches;
+            ++dst->nexecs;
+            dst->ntakes += b_info->take;
+
+            // if (b_info->take && !bitvector_qry(branches_seen, b_info->pcw)) {
+            //     bitvector_set(branches_seen, b_info->pcw);
+            //     ++ncold_target_misses;
+            // }
+
             *(struct branch_info *)arena_push_one(persist, hist.b_infos) = insn_info.branch_info;
             ++hist.nbranches;
 
-            hist.ncond      += insn_info.branch_info.cond;
-            hist.njalr      += insn_info.branch_info.jalr;
-            hist.nhint_ret  += insn_info.branch_info.hint_ret;
-            hist.nhint_call += insn_info.branch_info.hint_call;
+            hist.ncond      += b_info->cond;
+            hist.njalr      += b_info->jalr;
+            hist.nhint_ret  += b_info->hint_ret;
+            hist.nhint_call += b_info->hint_call;
         }
     }
 
-    // for (u64 i = 0; i < 32; ++i) {
-    //     printf("m[%8llx]: %x, %x\n", i, hist.addrs[i].pc, hist.addrs[i].target);
-    // }
-
-    // global state
-    u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
-    u64 phr = 0; // path history register, word bits (pc[2]) of pcs of last 64 conditional branches
-    u64 *branches_seen = bitvector_push(persist, div_rup(BIN_NWORDS, 64)); // branches encountered in execution so far; bitvector indexed by word
-    u64 ncold_target_misses = 0;
-        // in a perfect target predictor, a taken branch
-        // 1. misses unavoidably on the first encounter
-        // 2. hits on each subsequent encounter
-    struct basic_block open_bb = {
-        .entry_pcw  = 0,
-        .nbranches  = 0,
-        .b_infos    = hist.b_infos,
-        .ghr        = 0,
-        .phr        = 0
+    const struct sub_block_shape sb_64B3S  = {
+        .align_nbits    = 4, // log2(64B / (4B/word)) = 4
+        .nbranch_slots  = 3
     };
+    // struct basic_block_trace bb_trace       = write_bb_trace(persist, hist.b_infos, hist.nbranches, NULL);
+    struct basic_block_trace sb_64B3S_trace = write_bb_trace(persist, hist.b_infos, hist.nbranches, &sb_64B3S);
 
     // direction predictors
     u64 always_take_nflushes    = 0;
@@ -2239,15 +2264,10 @@ int main(int argc, char **argv)
 
     struct gshare gshare_classic= gshare_init(persist, 10, 10);
     struct gshare gshare_fold   = gshare_init(persist, 10, 32);
-
-    struct sub_block_shape btb_sb_shape = {
-        .align_nbits    = 4, // log2(64B / (4B/word)) = 4
-        .nbranch_slots  = 3
-    };
     {
-        __Assert(btb_sb_shape.align_nbits   <= PCW_NBITS);
-        __Assert(btb_sb_shape.nbranch_slots > 0);
-        __Assert(btb_sb_shape.nbranch_slots <= (1 << btb_sb_shape.align_nbits)); // a bb can only fill 1 << align_nbits branch slots
+        __Assert(sb_64B3S.align_nbits   <= PCW_NBITS);
+        __Assert(sb_64B3S.nbranch_slots > 0);
+        __Assert(sb_64B3S.nbranch_slots <= (1 << sb_64B3S.align_nbits)); // a bb can only fill 1 << align_nbits branch slots
     }
 
     struct tage     tage    = {0};
@@ -2266,7 +2286,7 @@ int main(int argc, char **argv)
         bb_tage = bb_tage_init(persist, &cfg);
         const struct _ahead_bb_tage_config ahead_cfg = {
             .tage_cfg       = cfg,
-            .sb_shape       = btb_sb_shape,
+            .sb_shape       = sb_64B3S,
             .ahead_ncycles  = 2
         };
         ahead_bb_tage = ahead_bb_tage_init(persist, &ahead_cfg);
@@ -2328,6 +2348,9 @@ int main(int argc, char **argv)
         memset(btb.stats, 0, sizeof(btb.stats));
     }
 
+    // global state
+    u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
+    u64 phr = 0; // path history register, word bits (pc[2]) of pcs of last 64 conditional branches
     for (u64 i = 0; i < hist.nbranches; ++i) {
         const struct branch_info *b_info = &hist.b_infos[i];
         const pc_t pcw  = b_info->pcw;
@@ -2426,34 +2449,27 @@ int main(int argc, char **argv)
             else                tage_sc_track_other(&tage_sc, pcw, tgtw, brtype);
         }
 
-        ++open_bb.nbranches;
-        const b8 close_bb = b_info->take || (i+1) == hist.nbranches; // bb closest here: taken or last branch in trace
-        if (close_bb) {
-            // all bb-based predictors update now
-            bb_tage_update(&bb_tage, &open_bb, &btb_sb_shape);
-            ahead_bb_tage_update(&ahead_bb_tage, &open_bb);
-        }
-
         // update global state
         if (b_info->cond) {
             ghr = (ghr << 1) | b_info->take;
             phr = (phr << 1) | (pcw & 1);
         }
 
-        if (b_info->take && !bitvector_qry(branches_seen, pcw)) {
-            bitvector_set(branches_seen, pcw);
-            ++ncold_target_misses;
-        }
-
-        if (close_bb) {
-            const u64 _open_bb_nbranches = open_bb.nbranches;
-            open_bb.entry_pcw   = tgtw;
-            open_bb.nbranches   = 0;
-            open_bb.b_infos     += _open_bb_nbranches;
-            open_bb.ghr         = ghr;
-            open_bb.phr         = phr;
-        }
     }
+
+    for (u64 i = 0; i < sb_64B3S_trace.nbbs; ++i) {
+        const struct basic_block *sub_bb = &sb_64B3S_trace.bbs[i];
+
+        bb_tage_update(&bb_tage, sub_bb, &sb_64B3S);
+        ahead_bb_tage_update(&ahead_bb_tage, sub_bb);
+    }
+
+    u64 ncold_target_misses = 0;
+    for (u64 w = 0; w < BIN_NWORDS; ++w)
+        ncold_target_misses += t_infos[w].ntakes != 0;
+        // in a perfect target predictor, a taken branch
+        // 1. misses unavoidably on the first encounter
+        // 2. hits on each subsequent encounter
 
     printf("ninsns:     %8llu\n", cpu.ninsns);
     printf("  branches: %8llu\n", hist.nbranches);
