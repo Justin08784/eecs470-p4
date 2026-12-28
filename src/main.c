@@ -954,9 +954,10 @@ void tage_update(struct tage *t, u64 pcw, u64 ghr, u64 phr, b8 take)
     const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
 #endif
 
-    // 2. update phase
+    // check prediction
     t->nflushes += pred != take;
 
+    // 2. update phase
     // update provider
     if (provider_ci)
         provider_e->ctr = scn_next(provider_e->ctr, 3, take);
@@ -1258,13 +1259,12 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
     const b8 hcpred_pred    = hcpred_ci ? scn_take(ti_entries[hcpred_ci]->ctr, 3) : base_pred;
     const pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
     const b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
-    // const b8 pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
 #else
     const pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
     const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
 #endif
 
-    // 2. update phase
+    // check prediction
     const b8 take = last_cond_branch->take;
 
     // end_pcw :=
@@ -1381,6 +1381,7 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
         } while (guess_end_pcw < real_end_pcw); // 4.
     }
 
+    // 2. update phase
     // update provider
     if (provider_right) {
         // reinforce (toward the edge)
@@ -1408,7 +1409,6 @@ void bb_tage_update_inner(struct bb_tage *t, const struct basic_block *bb, const
         provider_e->u = scn_next(provider_e->u, 2, provider_right);
 
     if ((hcpred_right != provider_right) && is_provider_na)
-    // if ((hcpred_pred != provider_pred)) // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
         t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, hcpred_right);
 #else
     if (pred_right != alt_right)
@@ -1672,8 +1672,6 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     tage.rng            = XORSHIFT64_INITIAL;
     tage.nflushes       = 0;
 
-    // tage._tag = arena_push_array(a, tage._tag, ncomponents);
-    // tage._ti_entries = arena_push_array(a, tage._ti_entries, ncomponents);
     tage._lookup_ti_entries = arena_push_array(a, tage._lookup_ti_entries, ncomponents);
     tage._update_ti_entries = arena_push_array(a, tage._update_ti_entries, ncomponents);
     return tage;
@@ -1684,8 +1682,6 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
 // possible outcome rectangle for power (c.f. way prediction; read about Cai 2025's approach too)
 void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_block *bb)
 {
-    // @Todo: Stop with this stupid sb_code_nbits pow2 alignment bullshit. Just store the full row contiguosly
-
     const struct sub_block_shape *sb_shape = &t->sb_shape;
     const u64 nsb_codes = sb_shape->nbranch_slots + 1;
         // e.g. if nbranch_slots = 3, codes = [0..3], where:
@@ -1708,7 +1704,6 @@ void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_bloc
     // - two allocations per flush: when a flush allocates an entry, also allocate a second one at least two tables higher. A branch that needs long
     // history then gets there in fewer flushes.
 
-    // __Assert(bb->nbranches > 0);
     const b8  ends_in_jump   = bb->nbranches && !bb->b_infos[bb->nbranches-1].cond;
     const u64 ncond_branches = bb->nbranches - ends_in_jump; // 0 if the sub-block is empty or only has a jump
 
@@ -1737,15 +1732,12 @@ void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_bloc
         // push->tag[ci]   = entry_pcw & mask_from_nbits(ti->tag_nbits);
 
         memcpy(&push->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push_idx*nfull_codes], nfull_codes*sizeof(*push->lookup));
-
-        // t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + idx];
     }
     // base is indexed by raw pcw
     push->idx[0] = entry_pcw & mask_from_nbits(idx_nbits);
     memcpy(push->lookup, &t->entries[push->idx[0]*nfull_codes], nfull_codes*sizeof(*push->lookup));
     push->real_sb = *bb;
     ++q->tail;
-    // t->_ti_entries[0]   = &t->entries[entry_pcw & mask_from_nbits(idx_nbits)];
 
     const u64 used = q->tail - q->head;
     __Assert(used <= (ahead_ncycles+1));
@@ -1765,6 +1757,16 @@ void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_bloc
         goto UPDATE_HISTORY; // nothing to predict or train
     const struct branch_info *last_cond_branch = &bb->b_infos[ncond_branches-1];
     const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(sb_shape->align_nbits);
+    const b8 take = last_cond_branch->take;
+
+    // end_pcw :=
+    // if (predict exit at or before last insn in line), pcw of predicted exit
+    // else (fallthrough), sentinel (pcw of first insn of contiguously next line)
+    // @Note: if predicted exit is not actually a branch in BTB (could happen due to multiple
+    // lines aliasing to same TAGE entry), it will be treated as fallthrough
+    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(sb_shape->align_nbits);
+    const pc_t next_line_pcw= line_pcw + (1 << sb_shape->align_nbits);
+    const pc_t real_end_pcw = take ? last_cond_branch->pcw : next_line_pcw;
 
     for (u64 ci = 0; ci < ncomponents; ++ci) {
         t->_lookup_ti_entries[ci] = &pull->lookup   [ci*nfull_codes     + full_code];
@@ -1779,304 +1781,295 @@ void ahead_bb_tage_update_inner(struct ahead_bb_tage *t, const struct basic_bloc
     struct bb_tage_entry **update_ti_entries = t->_update_ti_entries;
 
     // 1. lookup phase
-    u64 provider_ci = 0;
-    u64 alt_ci      = 0;
+    {
+        u64 provider_ci = 0;
+        u64 alt_ci      = 0;
 #ifdef USE_HCPRED
-    u64 hcpred_ci   = 0;
+        u64 hcpred_ci   = 0;
 #endif
-    for (u64 ci = ncomponents-1; ci >= 1; --ci) {
-        const struct bb_tage_entry *e = lookup_ti_entries[ci];
-        if (e->vld && tag[ci] == e->tag) {
-            // hit
-            if (provider_ci && !alt_ci)
-                alt_ci = ci;
-            if (!provider_ci)
-                provider_ci = ci;
+        for (u64 ci = ncomponents-1; ci >= 1; --ci) {
+            const struct bb_tage_entry *e = lookup_ti_entries[ci];
+            if (e->vld && tag[ci] == e->tag) {
+                // hit
+                if (provider_ci && !alt_ci)
+                    alt_ci = ci;
+                if (!provider_ci)
+                    provider_ci = ci;
 #ifdef USE_HCPRED
-            if (!hcpred_ci && !sc3_weak(e->ctr))
-                hcpred_ci = ci;
+                if (!hcpred_ci && !sc3_weak(e->ctr))
+                    hcpred_ci = ci;
+#endif
+            }
+        }
+
+        struct bb_tage_entry *alt_e        = lookup_ti_entries[alt_ci];
+        struct bb_tage_entry *provider_e   = lookup_ti_entries[provider_ci];
+
+        const u8 base_sc    = lookup_ti_entries[0]->sc;
+        const b8 base_pred  = scn_take(base_sc, 2);
+
+        const pc_t provider_woff= provider_e->woff;
+        const b8 provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
+        const b8 is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
+
+        const pc_t alt_woff = alt_e->woff;
+        const b8 alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
+        const b8 alt_over_na= sscn_take(t->use_alt_on_na);
+#ifdef USE_HCPRED
+        const pc_t hcpred_woff  = lookup_ti_entries[hcpred_ci]->woff;
+        const b8 hcpred_pred    = hcpred_ci ? scn_take(lookup_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
+        const pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
+        const b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
+#else
+        const pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
+        const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+#endif
+
+        // check prediction
+        pc_t pred_end_pcw       = next_line_pcw;
+        pc_t provider_end_pcw   = next_line_pcw;
+        pc_t alt_end_pcw        = next_line_pcw;
+#ifdef USE_HCPRED
+        pc_t hcpred_end_pcw     = next_line_pcw;
+#endif
+        for (u64 i = 0; i < ncond_branches; ++i) {
+            // searching the (perfect) "BTB" for the supposed predicted exit
+            const pc_t pcw = bb->b_infos[i].pcw;
+            if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
+            if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
+            if (alt_pred        && (pcw == (line_pcw + alt_woff))       ) alt_end_pcw       = pcw;
+#ifdef USE_HCPRED
+            if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
 #endif
         }
-    }
 
-    struct bb_tage_entry *alt_e        = lookup_ti_entries[alt_ci];
-    struct bb_tage_entry *provider_e   = lookup_ti_entries[provider_ci];
-
-    u8 base_sc    = lookup_ti_entries[0]->sc;
-    b8 base_pred  = scn_take(base_sc, 2);
-
-    pc_t provider_woff= provider_e->woff;
-    b8 provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
-    b8 is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
-
-    pc_t alt_woff = alt_e->woff;
-    b8 alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
-    b8 alt_over_na= sscn_take(t->use_alt_on_na);
+        const b8 pred_right       = pred_end_pcw      == real_end_pcw;
+        const b8 provider_right   = provider_end_pcw  == real_end_pcw;
+        const b8 alt_right        = alt_end_pcw       == real_end_pcw;
 #ifdef USE_HCPRED
-    pc_t hcpred_woff  = lookup_ti_entries[hcpred_ci]->woff;
-    b8 hcpred_pred    = hcpred_ci ? scn_take(lookup_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
-    pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
-    b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
-    // b8 pred       = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
-#else
-    pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
-    b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+        const b8 hcpred_right     = hcpred_end_pcw    == real_end_pcw;
 #endif
+        t->nflushes += !pred_right;
 
-    // 2. update phase
-    const b8 take = last_cond_branch->take;
+        if (pred_end_pcw < real_end_pcw) {
+            // exit_unknown_continue flush:
+            // @Note: TAGE predicted "exit at X", but X resolved not-taken and this bb has at least one more conditional branch.
+            // The CPU resumes fetch at X+1 but does not yet know–– even with a perfect BTB, which only gives positions––
+            // whether a later branch Y is the exit, or whether the bb any exit at all.
+            //
+            // Hardware updates TAGE for this bb only as soon as its exit conditions are known:
+            // 1. Y, the first taken branch after X, resolves (exit at Y), or
+            // 2. no exit: every remaining conditional branch in the bb resolves not-taken.
+            // @Note: In practice, an update will be held in the BPU update queue until the exit conditions are known.
+            //
+            // Meanwhile, a recovery policy must guess the current line's exit conditions to direct the resumed fetch.
+            // - this guess can be generated without consulting TAGE again for this line).
+            // - the prediction generated by the recovery policy does not train the BPU; no counter, u, allocation, use_alt_on_na or history update.
+            //
+            // Q1: Why not immediately push an incomplete-info update indexed at hash(entry pcw X+1, history) to BTB/TAGE?
+            // A1: @Definition: A canonical sub-block is a sub-block whose entry address is used under perfect prediction (or
+            // a member of the set of sub-blocks obtained by breaking up the executed branch trace left->to->right greedily according
+            // to the sub-block's two rules).
+            //
+            // Since, when TAGE learns to predict this bb accurately control flow will never enter at X+1, the X+1-keyed entry
+            // will be non-canonical (i.e. useless i.e. pollution). The sub-block must still be trained once, when its real exit
+            // is known (using the original lookup).
+            //
+            // Q2: Why no need to lookup this bb in TAGE again during recovery?
+            // A: entry_pcw / ghr / phr have not changed (they only update after a full canonical sub-block), so another lookup
+            // would just yield the same provider and spurious early exit.
 
-    // end_pcw :=
-    // if (predict exit at or before last insn in line), pcw of predicted exit
-    // else (fallthrough), sentinel (pcw of first insn of contiguously next line)
-    // @Note: if predicted exit is not actually a branch in BTB (could happen due to multiple
-    // lines aliasing to same TAGE entry), it will be treated as fallthrough
-    const pc_t line_pcw     = entry_pcw & ~mask_from_nbits(sb_shape->align_nbits);
-    const pc_t next_line_pcw= line_pcw + (1 << sb_shape->align_nbits);
-    const pc_t real_end_pcw = take ? last_cond_branch->pcw : next_line_pcw;
-    pc_t pred_end_pcw       = next_line_pcw;
-    pc_t provider_end_pcw   = next_line_pcw;
-    pc_t alt_end_pcw        = next_line_pcw;
+            // recovery policy 1: predict fallthrough (naive)
+            // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
+
+            // recovery policy 2:
+            // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
+            // 1. If S is nonempty with longest-history member m:
+            // a) if m predicts an exit after X, predict exit there
+            // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
+            // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
+            // 3. if none exists, predict fallthrough
+            // 4. if the exit condition is still not known repeat at 1.
+
+            const b8 base_weak      = (base_sc == SC_WN) || (base_sc == SC_WT);
+            const b8 provider_weak  = provider_ci   ? sc3_weak(provider_e->ctr) : base_weak;
+            const b8 alt_weak       = alt_ci        ? sc3_weak(alt_e->ctr)      : base_weak;
+
+            pc_t guess_end_pcw = pred_end_pcw;
+            do {
+                const pc_t x_pcw = guess_end_pcw;
+                b8 guess_backward = 1; // S is empty, or m is a weak not-taken
+                guess_end_pcw = next_line_pcw;// 3.
+
+                // 1. shortest history first, so the longest member of S has the last word
 #ifdef USE_HCPRED
-    pc_t hcpred_end_pcw     = next_line_pcw;
+                if (hcpred_end_pcw > x_pcw) {
+                    guess_end_pcw   = hcpred_end_pcw;
+                    guess_backward  = !hcpred_pred && !hcpred_ci && base_weak; // only the base can be weak
+                }
 #endif
-    for (u64 i = 0; i < ncond_branches; ++i) {
-        // searching the (perfect) "BTB" for the supposed predicted exit
-        const pc_t pcw = bb->b_infos[i].pcw;
-        if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
-        if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
-        if (alt_pred        && (pcw == (line_pcw + alt_woff))       ) alt_end_pcw       = pcw;
-#ifdef USE_HCPRED
-        if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
-#endif
-    }
+                if (alt_end_pcw > x_pcw) {
+                    guess_end_pcw   = alt_end_pcw;
+                    guess_backward  = !alt_pred && alt_weak;
+                }
+                if (provider_end_pcw > x_pcw) {
+                    guess_end_pcw   = provider_end_pcw;
+                    guess_backward  = !provider_pred && provider_weak;
+                }
 
-    b8 pred_right       = pred_end_pcw      == real_end_pcw;
-    b8 provider_right   = provider_end_pcw  == real_end_pcw;
-    b8 alt_right        = alt_end_pcw       == real_end_pcw;
-#ifdef USE_HCPRED
-    b8 hcpred_right     = hcpred_end_pcw    == real_end_pcw;
-#endif
-    t->nflushes += !pred_right;
-
-    if (pred_end_pcw < real_end_pcw) {
-        // exit_unknown_continue flush:
-        // @Note: TAGE predicted "exit at X", but X resolved not-taken and this bb has at least one more conditional branch.
-        // The CPU resumes fetch at X+1 but does not yet know–– even with a perfect BTB, which only gives positions––
-        // whether a later branch Y is the exit, or whether the bb any exit at all.
-        //
-        // Hardware updates TAGE for this bb only as soon as its exit conditions are known:
-        // 1. Y, the first taken branch after X, resolves (exit at Y), or
-        // 2. no exit: every remaining conditional branch in the bb resolves not-taken.
-        // @Note: In practice, an update will be held in the BPU update queue until the exit conditions are known.
-        //
-        // Meanwhile, a recovery policy must guess the current line's exit conditions to direct the resumed fetch.
-        // - this guess can be generated without consulting TAGE again for this line).
-        // - the prediction generated by the recovery policy does not train the BPU; no counter, u, allocation, use_alt_on_na or history update.
-        //
-        // Q1: Why not immediately push an incomplete-info update indexed at hash(entry pcw X+1, history) to BTB/TAGE?
-        // A1: @Definition: A canonical sub-block is a sub-block whose entry address is used under perfect prediction (or
-        // a member of the set of sub-blocks obtained by breaking up the executed branch trace left->to->right greedily according
-        // to the sub-block's two rules).
-        //
-        // Since, when TAGE learns to predict this bb accurately control flow will never enter at X+1, the X+1-keyed entry
-        // will be non-canonical (i.e. useless i.e. pollution). The sub-block must still be trained once, when its real exit
-        // is known (using the original lookup).
-        //
-        // Q2: Why no need to lookup this bb in TAGE again during recovery?
-        // A: entry_pcw / ghr / phr have not changed (they only update after a full canonical sub-block), so another lookup
-        // would just yield the same provider and spurious early exit.
-
-        // recovery policy 1: predict fallthrough (naive)
-        // t->nflushes += take; // Y's flush, if Y exists. X's flush is already counted by !pred_right
-
-        // recovery policy 2:
-        // Let S := {c \in {provider, hcpred, and alt} | c did not predict taken at or before X (since X's flush just proved them wrong)}
-        // 1. If S is nonempty with longest-history member m:
-        // a) if m predicts an exit after X, predict exit there
-        // b) else (m predicts not-taken), predict fallthrough if m's ctr/sc is not weak
-        // 2. otherwise, predict exit at the first branch after X in the block whose target is backward (exploit loops)
-        // 3. if none exists, predict fallthrough
-        // 4. if the exit condition is still not known repeat at 1.
-
-        const b8 base_weak      = (base_sc == SC_WN) || (base_sc == SC_WT);
-        const b8 provider_weak  = provider_ci   ? sc3_weak(provider_e->ctr) : base_weak;
-        const b8 alt_weak       = alt_ci        ? sc3_weak(alt_e->ctr)      : base_weak;
-
-        pc_t guess_end_pcw = pred_end_pcw;
-        do {
-            const pc_t x_pcw = guess_end_pcw;
-            b8 guess_backward = 1; // S is empty, or m is a weak not-taken
-            guess_end_pcw = next_line_pcw;// 3.
-
-            // 1. shortest history first, so the longest member of S has the last word
-    #ifdef USE_HCPRED
-            if (hcpred_end_pcw > x_pcw) {
-                guess_end_pcw   = hcpred_end_pcw;
-                guess_backward  = !hcpred_pred && !hcpred_ci && base_weak; // only the base can be weak
-            }
-    #endif
-            if (alt_end_pcw > x_pcw) {
-                guess_end_pcw   = alt_end_pcw;
-                guess_backward  = !alt_pred && alt_weak;
-            }
-            if (provider_end_pcw > x_pcw) {
-                guess_end_pcw   = provider_end_pcw;
-                guess_backward  = !provider_pred && provider_weak;
-            }
-
-            // 2.
-            if (guess_backward) {
-                for (u64 i = 0; i < ncond_branches; ++i) {
-                    const struct branch_info *b_info = &bb->b_infos[i];
-                    if (b_info->pcw > x_pcw && b_info->targetw <= b_info->pcw) {
-                        guess_end_pcw = b_info->pcw;
-                        break;
+                // 2.
+                if (guess_backward) {
+                    for (u64 i = 0; i < ncond_branches; ++i) {
+                        const struct branch_info *b_info = &bb->b_infos[i];
+                        if (b_info->pcw > x_pcw && b_info->targetw <= b_info->pcw) {
+                            guess_end_pcw = b_info->pcw;
+                            break;
+                        }
                     }
                 }
+
+                t->nflushes += guess_end_pcw != real_end_pcw;
+            } while (guess_end_pcw < real_end_pcw); // 4.
+        }
+    }
+
+    // 2. update phase
+    {
+        u64 provider_ci = 0;
+        u64 alt_ci      = 0;
+#ifdef USE_HCPRED
+        u64 hcpred_ci   = 0;
+#endif
+        for (u64 ci = ncomponents-1; ci >= 1; --ci) {
+            const struct bb_tage_entry *e = update_ti_entries[ci];
+            if (e->vld && tag[ci] == e->tag) {
+                // hit
+                if (provider_ci && !alt_ci)
+                    alt_ci = ci;
+                if (!provider_ci)
+                    provider_ci = ci;
+#ifdef USE_HCPRED
+                if (!hcpred_ci && !sc3_weak(e->ctr))
+                    hcpred_ci = ci;
+#endif
+            }
+        }
+
+        struct bb_tage_entry *alt_e       = update_ti_entries[alt_ci];
+        struct bb_tage_entry *provider_e  = update_ti_entries[provider_ci];
+
+        const u8 base_sc    = update_ti_entries[0]->sc;
+        const u8 base_pred  = scn_take(base_sc, 2);
+
+        const pc_t provider_woff= provider_e->woff;
+        const b8 provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
+        const b8 is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
+
+        const pc_t alt_woff = alt_e->woff;
+        const b8 alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
+        const b8 alt_over_na= sscn_take(t->use_alt_on_na);
+#ifdef USE_HCPRED
+        const pc_t hcpred_woff  = update_ti_entries[hcpred_ci]->woff;
+        const b8 hcpred_pred    = hcpred_ci ? scn_take(update_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
+        const pc_t pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
+        const b8 pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
+#else
+        const pc_t pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
+        const b8 pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+#endif
+
+        pc_t pred_end_pcw    = next_line_pcw;
+        pc_t provider_end_pcw= next_line_pcw;
+        pc_t alt_end_pcw     = next_line_pcw;
+#ifdef USE_HCPRED
+        pc_t hcpred_end_pcw  = next_line_pcw;
+#endif
+        for (u64 i = 0; i < ncond_branches; ++i) {
+            // searching the (perfect) "BTB" for the supposed predicted exit
+            const pc_t pcw = bb->b_infos[i].pcw;
+            if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
+            if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
+            if (alt_pred        && (pcw == (line_pcw + alt_woff))       ) alt_end_pcw       = pcw;
+#ifdef USE_HCPRED
+            if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
+#endif
+        }
+
+        const b8 pred_right      = pred_end_pcw      == real_end_pcw;
+        const b8 provider_right  = provider_end_pcw  == real_end_pcw;
+        const b8 alt_right       = alt_end_pcw       == real_end_pcw;
+#ifdef USE_HCPRED
+        const b8 hcpred_right    = hcpred_end_pcw    == real_end_pcw;
+#endif
+
+        // update provider
+        if (provider_right) {
+            // reinforce (toward the edge)
+            if (provider_ci)    provider_e->ctr = scn_next(provider_e->ctr, 3, provider_pred);
+            else                provider_e->sc  = scn_next(provider_e->sc,  2, provider_pred);
+
+        } else {
+            const b8 is_exit_confidence_weak = provider_ci ? sc3_weak(provider_e->ctr) : (provider_e->sc == SC_WN) || (provider_e->sc == SC_WT);
+
+            if (is_exit_confidence_weak) {
+                // initialize at middle
+                if (provider_ci)provider_e->ctr = take ? SC3_WT : SC3_WN;
+                else            provider_e->sc  = take ? SC_WT  : SC_WN;
+                provider_e->woff = last_cond_branch_woff;
+
+            } else {
+                // curtail (toward the middle)
+                if (provider_ci)provider_e->ctr = scn_next(provider_e->ctr, 3, !provider_pred);
+                else            provider_e->sc  = scn_next(provider_e->sc,  2, !provider_pred);
+            }
+        }
+
+#ifdef USE_HCPRED
+        if (provider_right != alt_right)
+            provider_e->u = scn_next(provider_e->u, 2, provider_right);
+
+        if ((hcpred_right != provider_right) && is_provider_na)
+            t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, hcpred_right);
+#else
+        if (pred_right != alt_right)
+            provider_e->u = scn_next(provider_e->u, 2, pred_right);
+
+        if ((alt_right != provider_right) && is_provider_na)
+            t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, alt_right);
+#endif
+
+        if (!pred_right  && !provider_right && provider_ci < (ncomponents-1)) {
+            const u64 start_ci = provider_ci + 1;
+
+            u64 alloc_ci;
+            {
+                u64 useless_mask= 0; relies_on(mask_fits_u64(ncomponents)); // rely on assumption
+                for (u64 ci = start_ci; ci < ncomponents; ++ci)
+                    useless_mask |= ((u64) (update_ti_entries[ci]->u == 0)) << ci;
+                u64 kept_useless_mask = t->rng & useless_mask;
+                xorshift64(&t->rng);
+
+                // (B) Avoiding ping-phenomenon:
+                // every set bit needs all lower bits unset for ctzll reach it, making ctzll a probability halving search
+                alloc_ci =  kept_useless_mask   ? __builtin_ctzll(kept_useless_mask):
+                            useless_mask        ? __builtin_ctzll(useless_mask)     :
+                            0;
             }
 
-            t->nflushes += guess_end_pcw != real_end_pcw;
-        } while (guess_end_pcw < real_end_pcw); // 4.
-    }
+            if (alloc_ci) {
+                *update_ti_entries[alloc_ci] = (struct bb_tage_entry) {
+                    .tag    = tag[alloc_ci],
+                    .woff   = last_cond_branch_woff,
+                    .ctr    = take ? SC3_WT : SC3_WN,
+                    .u      = 0, // strong not useful
+                    .vld    = 1
+                };
 
-    // ok mb this is the actual update phase
-    // @Todo: put lookup-pred/update in separate scopes so the none of the variables can leak
-    provider_ci = 0;
-    alt_ci      = 0;
-#ifdef USE_HCPRED
-    hcpred_ci   = 0;
-#endif
-    for (u64 ci = ncomponents-1; ci >= 1; --ci) {
-        const struct bb_tage_entry *e = update_ti_entries[ci];
-        if (e->vld && tag[ci] == e->tag) {
-            // hit
-            if (provider_ci && !alt_ci)
-                alt_ci = ci;
-            if (!provider_ci)
-                provider_ci = ci;
-#ifdef USE_HCPRED
-            if (!hcpred_ci && !sc3_weak(e->ctr))
-                hcpred_ci = ci;
-#endif
-        }
-    }
-
-    alt_e       = update_ti_entries[alt_ci];
-    provider_e  = update_ti_entries[provider_ci];
-
-    base_sc    = update_ti_entries[0]->sc;
-    base_pred  = scn_take(base_sc, 2);
-
-    provider_woff= provider_e->woff;
-    provider_pred  = provider_ci ? scn_take(provider_e->ctr, 3) : base_pred;
-    is_provider_na = provider_ci ? (provider_e->u == 0) && sc3_weak(provider_e->ctr) : 0; // na := newly allocated
-
-    alt_woff = alt_e->woff;
-    alt_pred   = alt_ci ? scn_take(alt_e->ctr, 3) : base_pred;
-    alt_over_na= sscn_take(t->use_alt_on_na);
-#ifdef USE_HCPRED
-    hcpred_woff  = update_ti_entries[hcpred_ci]->woff;
-    hcpred_pred    = hcpred_ci ? scn_take(update_ti_entries[hcpred_ci]->ctr, 3) : base_pred;
-    pred_woff= (is_provider_na && alt_over_na) ? hcpred_woff : provider_woff;
-    pred       = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
-#else
-    pred_woff= (is_provider_na && alt_over_na) ? alt_woff : provider_woff;
-    pred       = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
-#endif
-
-    pred_end_pcw    = next_line_pcw;
-    provider_end_pcw= next_line_pcw;
-    alt_end_pcw     = next_line_pcw;
-#ifdef USE_HCPRED
-    hcpred_end_pcw  = next_line_pcw;
-#endif
-    for (u64 i = 0; i < ncond_branches; ++i) {
-        // searching the (perfect) "BTB" for the supposed predicted exit
-        const pc_t pcw = bb->b_infos[i].pcw;
-        if (pred            && (pcw == (line_pcw + pred_woff))      ) pred_end_pcw      = pcw;
-        if (provider_pred   && (pcw == (line_pcw + provider_woff))  ) provider_end_pcw  = pcw;
-        if (alt_pred        && (pcw == (line_pcw + alt_woff))       ) alt_end_pcw       = pcw;
-#ifdef USE_HCPRED
-        if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
-#endif
-    }
-
-    pred_right      = pred_end_pcw      == real_end_pcw;
-    provider_right  = provider_end_pcw  == real_end_pcw;
-    alt_right       = alt_end_pcw       == real_end_pcw;
-#ifdef USE_HCPRED
-    hcpred_right    = hcpred_end_pcw    == real_end_pcw;
-#endif
-
-    // update provider
-    if (provider_right) {
-        // reinforce (toward the edge)
-        if (provider_ci)    provider_e->ctr = scn_next(provider_e->ctr, 3, provider_pred);
-        else                provider_e->sc  = scn_next(provider_e->sc,  2, provider_pred);
-
-    } else {
-        const b8 is_exit_confidence_weak = provider_ci ? sc3_weak(provider_e->ctr) : (provider_e->sc == SC_WN) || (provider_e->sc == SC_WT);
-
-        if (is_exit_confidence_weak) {
-            // initialize at middle
-            if (provider_ci)provider_e->ctr = take ? SC3_WT : SC3_WN;
-            else            provider_e->sc  = take ? SC_WT  : SC_WN;
-            provider_e->woff = last_cond_branch_woff;
-
-        } else {
-            // curtail (toward the middle)
-            if (provider_ci)provider_e->ctr = scn_next(provider_e->ctr, 3, !provider_pred);
-            else            provider_e->sc  = scn_next(provider_e->sc,  2, !provider_pred);
-        }
-    }
-
-#ifdef USE_HCPRED
-    if (provider_right != alt_right)
-        provider_e->u = scn_next(provider_e->u, 2, provider_right);
-
-    if ((hcpred_right != provider_right) && is_provider_na)
-    // if ((hcpred_pred != provider_pred)) // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
-        t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, hcpred_right);
-#else
-    if (pred_right != alt_right)
-        provider_e->u = scn_next(provider_e->u, 2, pred_right);
-
-    if ((alt_right != provider_right) && is_provider_na)
-        t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, alt_right);
-#endif
-
-    if (!pred_right  && !provider_right && provider_ci < (ncomponents-1)) {
-        const u64 start_ci = provider_ci + 1;
-
-        u64 alloc_ci;
-        {
-            u64 useless_mask= 0; relies_on(mask_fits_u64(ncomponents)); // rely on assumption
-            for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                useless_mask |= ((u64) (update_ti_entries[ci]->u == 0)) << ci;
-            u64 kept_useless_mask = t->rng & useless_mask;
-            xorshift64(&t->rng);
-
-            // (B) Avoiding ping-phenomenon:
-            // every set bit needs all lower bits unset for ctzll reach it, making ctzll a probability halving search
-            alloc_ci =  kept_useless_mask   ? __builtin_ctzll(kept_useless_mask):
-                        useless_mask        ? __builtin_ctzll(useless_mask)     :
-                        0;
-        }
-
-        if (alloc_ci) {
-            *update_ti_entries[alloc_ci] = (struct bb_tage_entry) {
-                .tag    = tag[alloc_ci],
-                .woff   = last_cond_branch_woff,
-                .ctr    = take ? SC3_WT : SC3_WN,
-                .u      = 0, // strong not useful
-                .vld    = 1
-            };
-
-        } else {
-            // base predictor is never allocated, so ci == 0 means not found
-            for (u64 ci = start_ci; ci < ncomponents; ++ci)
-                --update_ti_entries[ci]->u;
+            } else {
+                // base predictor is never allocated, so ci == 0 means not found
+                for (u64 ci = start_ci; ci < ncomponents; ++ci)
+                    --update_ti_entries[ci]->u;
+            }
         }
     }
 
@@ -2334,8 +2327,6 @@ int main(int argc, char **argv)
         btb.cur_age = 0;
         memset(btb.stats, 0, sizeof(btb.stats));
     }
-
-    // struct ftb {u8 todo;};
 
     for (u64 i = 0; i < hist.nbranches; ++i) {
         const struct branch_info *b_info = &hist.b_infos[i];
