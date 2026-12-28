@@ -55,9 +55,13 @@ Non-bullshit takes:
     - also compare against control indexed by hash(pc) only to see how much the registers contribute
 - Seznec's code: https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
 
+- Seznec 2011, "4.1 Reducing the Number of Accesses on the Branch Predictor" : for eliminating/mitigating retire-time BPU update reads
+
 - per-thread history replay for DSE
 
 - n-ahead, bb-based simple predictors (e.g. gshare, bimodal) could be cheaper than TAGE
+
+- sub-classify branches in trace further (e.g. looped, random) so we can optimize for flushes
 */
 
 #define ARENA_IMPLEMENTATION
