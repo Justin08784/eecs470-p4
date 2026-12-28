@@ -41,7 +41,8 @@ Non-bullshit takes:
 - loop predictor
     - References:
         - Sherwood 2000 (original)
-        - Seznec 2007, 2015, 2015 (combinations with TAGE + refinements)
+        - Seznec 2015 (IMLI)
+        - Seznec 2024, cookbook (global history-only IMLI; more convenient!)
         - gem5 source: https://gem5.googlesource.com/public/gem5/+/0a36956261c67d61def90e1aefeb6c46568ff167/src/cpu/pred/ltage.cc
 
 - data-dependent conditional branch correction:
