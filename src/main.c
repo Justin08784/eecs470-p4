@@ -54,6 +54,18 @@ Non-bullshit takes:
     (@Note: drop either register if not informative; control dynamically with usefulness counter per pattern: both, rs1 only, rs2 only)
     - override TAGE conditional on "prefer correction to TAGE" usefulness counter
     - also compare against control indexed by hash(pc) only to see how much the registers contribute
+    Amendments 1:
+    - implement as a voter in TAGE-SC(-L)'s statistical corrector
+    - roughly, we should expect it to only care–– per source register––about the pc of the last-writing instruction;
+    ignore unless the last-writer is what this predictor expects?
+    Amendments 2:
+    - use (sub-block + branch slot distance) or ROB index or some other exact distance to last writer. If the last writer
+    distance is sufficiently large, it can be safe to *literally just compute the branch in the BPU*).
+    (RUNLTS, CBP2025: decode tags a register with its newest writer's ROB index, and only that writer's completion makes the entry valid)
+        -> similar principle for indirect-target prediction
+    - trace_info can track the trace-instruction distance from a conditional branch and its last writer(s)
+    - probe even further ahead (track last writers to last writers) to improve chances of being early enough + learn
+    a function/statistical correction on those early registers
 - Seznec's code: https://team.inria.fr/pacap/members/andre-seznec/branch-prediction-research/#PredictorCodes
 
 - Seznec 2011, "4.1 Reducing the Number of Accesses on the Branch Predictor" : for eliminating/mitigating retire-time BPU update reads
@@ -63,6 +75,27 @@ Non-bullshit takes:
 - n-ahead, bb-based simple predictors (e.g. gshare, bimodal) could be cheaper than TAGE
 
 - sub-classify branches in trace further (e.g. looped, random) so we can optimize for flushes
+- mark unpaired returns in the BTB as "dont trust hint_ret bit"
+
+- probe information-theoretic limits of branch prediction accuracy on given trace. e.g. for given input bits (global history,
+path history, local history, stale register value etc. etc. even other niche state in the CPU), what's the optimal boolean
+function that can be learned? history compression (e.g. how optimal is TAGE at this?)? c.f. Lz compression?
+
+- learn filters to squash out global history noise (e.g. some prior branches don't matter for predicting this branch)
+
+- Collect all sub block traces before the replay loop
+- Branch classification: indirect branches whose targets never changed (even if it wasnt a pure jump). Unpaired returns. Etc.
+- Belady cache prefetch to determine best case throughput for given memory throughput, memory latency, and cache size
+Isn't this a register allocation problem (use Chaitin-Briggs?)? (e.g. DWs are "registers") DWs in a set compete for way "registers".
+DP solution? (take inspiration from your Fengshui rewrite's branch and bound)
+- full DW stores are absorbed in SQ->LQ forwarding (within some latency window) assuming the referenced DW is not used
+any time in the near future, so the DW need not be fetched from memory at all. Or more generally, if the load fits inside
+the data-value written by the store.
+- Load/store address prediction. Stable/highly predictable addresses rename to registers to allow forwarding.
+- track cache working sets across N sub-block time windows maybe. Load balance memory operations across windows to avoid stall
+during busy windows (including preemptive eviction of non-working elements). At cache capacity, the working set contents can't
+change too fast within a time interval (track the deltas) due to memory throuhgput. Prefetcher that predicts future working set deltas?
+- prefetcher is basically super deeply "ahead pipelined" predictor (memory latency is like ahead delay)
 */
 
 #define ARENA_IMPLEMENTATION
