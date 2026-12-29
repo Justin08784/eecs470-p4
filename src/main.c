@@ -839,10 +839,6 @@ struct sc {
     i8 *i_bias;
 
     // counters
-    u64 phr;// my path history; shifts in lowest bit of branch 16-bit PHR works better than even 64-bit Seznec's phist on course workloads for some reason
-    u64 ghist;
-    u64 phist;
-    u64 GH;
     u64 TaIMLI;
     u64 BrIMLI;
     u64 FHIST;
@@ -878,6 +874,10 @@ struct tage {
 
     u64 nflushes;
 
+    u64 phr;// my path history; shifts in lowest bit of branch 16-bit PHR works better than even 64-bit Seznec's phist on course workloads for some reason
+    u64 ghist;
+    u64 phist;
+    u64 GH;
     struct sc sc;
 
     // scratch
@@ -946,6 +946,7 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
     tage.idx_nbits          = idx_nbits;
     tage.path_nbits         = path_nbits;
     tage.u_reset_period     = 1 << 18;
+    tage.sc_setting         = cfg->sc_setting;
 
     const u64 nentries_per_c = 1 << idx_nbits;
     const u64 ntotal_entries = nentries_per_c * ncomponents;
@@ -979,7 +980,10 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
     // @Consider: Seznec sets different 3 table sizes for base (bimodal), tagged components, and SC tables.
     // Consider if different table sizes are worth parameterizing.
     // @Consider: random initialization of bias (match Seznec)
-    tage.sc_setting     = cfg->sc_setting;
+    tage.phr    = 0;
+    tage.ghist  = 0;
+    tage.phist  = 0;
+    tage.GH     = 0;
     if (tage.sc_setting >= SC_LOW) {
         struct sc *sc = &tage.sc;
         memset(&tage.sc, 0, sizeof(tage.sc));
@@ -1019,10 +1023,13 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
         goto UPDATE_HISTORY;
 
     #define USE_HCPRED
+    // - hcpred defined in Seznec 2024, TAGE an engineering cookbook. Replaces altpred during lookup due to:
+    //  1. marginal accuracy improvement
+    //  2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
+    // - disable USE_HCPRED for the original TAGE experience (SC is not supported in this config because I don't care)
+
     // #define USE_SEZNEC_PATH_HISTORY
-    // hcpred defined in Seznec 2024, TAGE an engineering cookbook. Replaces altpred during lookup due to:
-    // 1. marginal accuracy improvement
-    // 2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
+    // enable to use phist, else our phr
 
     const u64 nentries_per_c    = 1ull << idx_nbits;
 
@@ -1032,9 +1039,9 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1; // this is just (ll)abs + 1 btw
 
 #ifdef USE_SEZNEC_PATH_HISTORY
-        u64 path= path_fold(sc->phist, min(4*ti->L, t->path_nbits), idx_nbits, ci);
+        u64 path= path_fold(t->phist, min(4*ti->L, t->path_nbits), idx_nbits, ci);
 #else
-        u64 path= path_fold(sc->phr, min(ti->L, t->path_nbits), idx_nbits, ci);
+        u64 path= path_fold(t->phr, min(ti->L, t->path_nbits), idx_nbits, ci);
 #endif
 
         u64 idx = (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
@@ -1085,16 +1092,13 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
     const b8 hcpred_pred= hcpred_ci ? scn_take(ti_entries[hcpred_ci]->ctr, 3) : base_pred;
     b8 pred = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
     // b8 pred = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
-#else
-    b8 pred = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
-#endif
 
     const u64 BHIST             = sc->BrIMLI == 0 ? sc->BBHIST : ((sc->BBHIST & 15) + (sc->BrIMLI << 6)) ^ (sc->BrIMLI >> 4);
-    const u64 F_TaIMLI          = (sc->TaIMLI == 0 || sc->TaIMLI == sc->BrIMLI) ? sc->GH : sc->TaIMLI;
+    const u64 F_TaIMLI          = (sc->TaIMLI == 0 || sc->TaIMLI == sc->BrIMLI) ? t->GH : sc->TaIMLI;
 #ifdef USE_SEZNEC_PATH_HISTORY
-    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? sc->phist : sc->BrIMLI;
+    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? t->phist : sc->BrIMLI;
 #else
-    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? sc->phr : sc->BrIMLI;
+    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? t->phr : sc->BrIMLI;
 #endif
 
     const u64 bias_lmap_idx     = provider_pred | (hcpred_pred << 1);  // 0..3
@@ -1149,11 +1153,21 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
         pred = (tage_conf != 3) || (llabs(sc_sum) >= sc->update_threshold/2) ? sc_all_sum_pred : provider_pred;
 
     }
+#else
+    b8 pred = (is_provider_na && alt_over_na) ? alt_pred : provider_pred;
+#endif
 
     // check prediction
     t->nflushes += pred != take;
 
     // 2. update phase
+    // update provider
+    if (provider_ci)
+        provider_e->ctr = scn_next(provider_e->ctr, 3, take);
+    else
+        provider_e->sc  = scn_next(provider_e->sc, 2, take);
+
+#ifdef USE_HCPRED
     if (t->sc_setting >= SC_LOW) {
         if ((sc_all_sum_pred != take) || (llabs(sc_sum) < sc->update_threshold)) {
             #define scn_update(sc, n, take)     do {(sc) = scn_next((sc), (n), (take));} while (0)
@@ -1183,13 +1197,6 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
         }
     }
 
-    // update provider
-    if (provider_ci)
-        provider_e->ctr = scn_next(provider_e->ctr, 3, take);
-    else
-        provider_e->sc  = scn_next(provider_e->sc, 2, take);
-
-#ifdef USE_HCPRED
     if (provider_pred != alt_pred) {
         if (t->sc_setting == SC_NONE) {
             provider_e->u = scn_next(provider_e->u, 2, provider_pred == take);
@@ -1197,24 +1204,26 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
             if (provider_pred == take || sc_all_sum_pred == take) {
                 provider_e->u = scn_next(provider_e->u, 2, provider_pred == take);
             }
-
         }
     }
 
     if ((hcpred_pred != provider_pred) && is_provider_na)
     // if ((hcpred_pred != provider_pred)) // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
         t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, hcpred_pred == take);
+
+    const b8 alloc = t->sc_setting == SC_NONE
+        ? (pred         != take) && (provider_pred  != take) && (provider_ci < (ncomponents-1))
+        : (provider_pred!= take) && (sc_low_sum_pred!= take) && (provider_ci < (ncomponents-1));
 #else
     if (pred != alt_pred)
         provider_e->u = scn_next(provider_e->u, 2, pred == take);
 
     if ((alt_pred != provider_pred) && is_provider_na)
         t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, alt_pred == take);
+
+    const b8 alloc = (pred != take) && (provider_pred != take) && (provider_ci < (ncomponents-1));
 #endif
 
-    const b8 alloc = t->sc_setting == SC_NONE
-        ? (pred         != take) && (provider_pred  != take) && (provider_ci < (ncomponents-1))
-        : (provider_pred!= take) && (sc_low_sum_pred!= take) && (provider_ci < (ncomponents-1));
     if (alloc) {
         const u64 start_ci = provider_ci + 1;
 
@@ -1262,16 +1271,16 @@ UPDATE_HISTORY:;
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 L   = ti->L;
         u64 T   = ti->tag_nbits;
-        b8  out = (sc->ghist >> (L-1)) & 1;
+        b8  out = (t->ghist >> (L-1)) & 1;
         ti->fi  = update_fh(ti->fi,  idx_nbits, (L-1) % idx_nbits,  take, out);
         ti->ft0 = update_fh(ti->ft0, T,         (L-1) % T,          take, out);
         ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
     }
 
-
+    const u64 targetw  = b_info->targetw;
+#ifdef USE_HCPRED
     #define SC_REGION_NBITS 4 // 64B region = 16 words
     // #define SC_REGION_NBITS 1
-    const u64 targetw  = b_info->targetw;
     const i64 imli_max = mask_from_nbits(idx_nbits);
 
     if (take && targetw > pcw)
@@ -1301,12 +1310,12 @@ UPDATE_HISTORY:;
         }
 
     }
-
+#endif
     const u64 next  = take ? targetw : pcw + 1;
-    sc->GH      = (((sc->GH << 2) ^ pcw) << 2) ^ next ^ (next >> 4);
-    sc->ghist   = (sc->ghist << 1) | take;
-    sc->phist   = (sc->phist << 4) ^ pcw ^ (pcw >> 2) ^ (pcw >> 4) ^ targetw ^ (take << 3);
-    sc->phr     = (sc->phr << 1) | (pcw & 1);
+    t->GH   = (((t->GH << 2) ^ pcw) << 2) ^ next ^ (next >> 4);
+    t->ghist= (t->ghist << 1) | take;
+    t->phist= (t->phist << 4) ^ pcw ^ (pcw >> 2) ^ (pcw >> 4) ^ targetw ^ (take << 3);
+    t->phr  = (t->phr << 1) | (pcw & 1);
 
     #undef USE_HCPRED
 }
