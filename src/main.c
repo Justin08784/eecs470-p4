@@ -782,15 +782,46 @@ static inline u64 update_fh(u64 fhr, u64 fh_len, u64 last, b8 shf_in, b8 shf_out
     return rv ^ (shf_in & 1);
 }
 
-void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
+// void gshare_update(struct gshare *g, u64 pcw, u64 ghr, b8 take)
+void gshare_update(struct gshare *g, u64 ghr, const struct branch_info *b_info)
 {
+    u64 pcw = b_info->pcw;
+    b8 take = b_info->take;
+    if (!b_info->cond)
+        goto UPDATE_HISTORY;
+
     u64 idx = (pcw ^ g->fhr) & mask_from_nbits(g->fh_len);
     u8 sc   = sc_get(g->scs, idx);
     g->nflushes += scn_take(sc, 2) != take;
 
     sc_update(g->scs, idx, scn_next(sc, 2, take));
+UPDATE_HISTORY:;
     b8 shf_out  = (ghr >> (g->gh_len-1)) & 1;
     g->fhr      = update_fh(g->fhr, g->fh_len, g->last, take, shf_out);
+}
+
+static inline void update_ghr(u64 *ghr, b8 take)
+{
+    // global history register, up to 64 branches
+    *ghr = (*ghr << 1) | take;
+}
+
+// #define USE_SEZNEC_PATH_HISTORY // enable to use Seznec's phr (named "phist" in predictor.h)
+static inline void update_phr(u64 *phr, pc_t pcw, pc_t targetw, b8 take)
+{
+#ifdef USE_SEZNEC_PATH_HISTORY
+    *phr= (*phr << 4) ^ pcw ^ (pcw >> 2) ^ (pcw >> 4) ^ targetw ^ (take << 3);
+#else
+    // my path history register, word bits (pc[2]) of pcs of last 64 branches
+    // (works better than even 64-bit Seznec's phr on course workloads for some reason)
+    *phr= (*phr << 1) | (pcw & 1);
+#endif
+}
+
+static inline void update_GH(u64 *GH, pc_t pcw, pc_t targetw, b8 take)
+{
+    const pc_t next = take ? targetw : pcw + 1;
+    *GH = (((*GH << 2) ^ pcw) << 2) ^ next ^ (next >> 4);
 }
 
 // @Todo:
@@ -874,9 +905,8 @@ struct tage {
 
     u64 nflushes;
 
-    u64 phr;// my path history; shifts in lowest bit of branch 16-bit PHR works better than even 64-bit Seznec's phist on course workloads for some reason
-    u64 ghist;
-    u64 phist;
+    u64 ghr;
+    u64 phr;
     u64 GH;
     struct sc sc;
 
@@ -980,9 +1010,8 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
     // @Consider: Seznec sets different 3 table sizes for base (bimodal), tagged components, and SC tables.
     // Consider if different table sizes are worth parameterizing.
     // @Consider: random initialization of bias (match Seznec)
+    tage.ghr    = 0;
     tage.phr    = 0;
-    tage.ghist  = 0;
-    tage.phist  = 0;
     tage.GH     = 0;
     if (tage.sc_setting >= SC_LOW) {
         struct sc *sc = &tage.sc;
@@ -1013,8 +1042,9 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
 
 // Predict, count the misprediction, then update (immediate update), following
 // Seznec & Michaud 2006, sections 3.2.1-3.2.4. ghr/phr are the histories *before* this branch.
-void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
+void tage_update(struct tage *t, const struct branch_info *b_info)
 {
+    const pc_t pcw          = b_info->pcw;
     const b8 take           = b_info->take;
     const u64 ncomponents   = t->ntagged_components+1;
     const u64 idx_nbits     = t->idx_nbits;
@@ -1028,22 +1058,13 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
     //  2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
     // - disable USE_HCPRED for the original TAGE experience (SC is not supported in this config because I don't care)
 
-    // #define USE_SEZNEC_PATH_HISTORY
-    // enable to use phist, else our phr
-
     const u64 nentries_per_c    = 1ull << idx_nbits;
 
     // index and tag for every tagged table
     for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1; // this is just (ll)abs + 1 btw
-
-#ifdef USE_SEZNEC_PATH_HISTORY
-        u64 path= path_fold(t->phist, min(4*ti->L, t->path_nbits), idx_nbits, ci);
-#else
-        u64 path= path_fold(t->phr, min(ti->L, t->path_nbits), idx_nbits, ci);
-#endif
-
+        u64 path= path_fold(t->phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
         u64 idx = (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
 
         t->_tag[ci] = (pcw ^ ti->ft0 ^ (ti->ft1 << 1))  & mask_from_nbits(ti->tag_nbits);
@@ -1095,11 +1116,7 @@ void tage_update(struct tage *t, u64 pcw, const struct branch_info *b_info)
 
     const u64 BHIST             = sc->BrIMLI == 0 ? sc->BBHIST : ((sc->BBHIST & 15) + (sc->BrIMLI << 6)) ^ (sc->BrIMLI >> 4);
     const u64 F_TaIMLI          = (sc->TaIMLI == 0 || sc->TaIMLI == sc->BrIMLI) ? t->GH : sc->TaIMLI;
-#ifdef USE_SEZNEC_PATH_HISTORY
-    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? t->phist : sc->BrIMLI;
-#else
     const u64 F_BrIMLI          = sc->BrIMLI == 0 ? t->phr : sc->BrIMLI;
-#endif
 
     const u64 bias_lmap_idx     = provider_pred | (hcpred_pred << 1);  // 0..3
     const u64 bias_pc_idx       = (pcw ^ (pcw >> (idx_nbits - 5))) & mask_from_nbits(idx_nbits);
@@ -1271,7 +1288,7 @@ UPDATE_HISTORY:;
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 L   = ti->L;
         u64 T   = ti->tag_nbits;
-        b8  out = (t->ghist >> (L-1)) & 1;
+        b8  out = (t->ghr >> (L-1)) & 1;
         ti->fi  = update_fh(ti->fi,  idx_nbits, (L-1) % idx_nbits,  take, out);
         ti->ft0 = update_fh(ti->ft0, T,         (L-1) % T,          take, out);
         ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take, out);
@@ -1311,11 +1328,9 @@ UPDATE_HISTORY:;
 
     }
 #endif
-    const u64 next  = take ? targetw : pcw + 1;
-    t->GH   = (((t->GH << 2) ^ pcw) << 2) ^ next ^ (next >> 4);
-    t->ghist= (t->ghist << 1) | take;
-    t->phist= (t->phist << 4) ^ pcw ^ (pcw >> 2) ^ (pcw >> 4) ^ targetw ^ (take << 3);
-    t->phr  = (t->phr << 1) | (pcw & 1);
+    update_ghr(&t->ghr, take);
+    update_phr(&t->phr, pcw, targetw, take);
+    update_GH(&t->GH, pcw, targetw, take);
 
     #undef USE_HCPRED
 }
@@ -1328,6 +1343,7 @@ struct basic_block {
     // history leading up to (but excluding) basic block
     u64 ghr;
     u64 phr;
+    u64 GH;
 };
 
 struct sub_block_shape {
@@ -1472,8 +1488,11 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
         return;
     const struct branch_info *last_branch = &bb->b_infos[bb->nbranches-1];
     const u64 ncond_branches = bb->nbranches - !last_branch->cond;
+
+    const u64 ncomponents       = t->ntagged_components+1;
+    const u64 idx_nbits         = t->idx_nbits;
     if (ncond_branches == 0)
-        return;
+        goto UPDATE_HISTORY;
     const struct branch_info *last_cond_branch = &bb->b_infos[ncond_branches-1];
     const pc_t last_cond_branch_woff = last_cond_branch->pcw & mask_from_nbits(btb_sb_shape->align_nbits);
 
@@ -1484,16 +1503,13 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
     // hcpred defined in Seznec 2024, TAGE an engineering cookbook. Replaces altpred during lookup due to:
     // 1. marginal accuracy improvement
     // 2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
-
-    const u64 ncomponents       = t->ntagged_components+1;
-    const u64 idx_nbits         = t->idx_nbits;
     const u64 nentries_per_c    = 1ull << idx_nbits;
 
     // index and tag for every tagged table
     for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
-        u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, ci);
+        u64 path= path_fold(phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
         u64 idx = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
 
         t->_tag[ci] = (entry_pcw ^ ti->ft0 ^ (ti->ft1 << 1))  & mask_from_nbits(ti->tag_nbits);
@@ -1738,8 +1754,6 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
         }
     }
 
-    // folded histories: shift in `take`, shift out the bit at age L-1
-    u64 ghr = bb->ghr;
     for (u64 i = 0; i < ncond_branches; ++i) {
         // periodic u reset (@Note: no effect on accuracy on course workloads; consider dropping)
         if (++t->u_tick % t->u_reset_period == 0) {
@@ -1748,7 +1762,12 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
             for (u64 e = 0; e < ncomponents*nentries_per_c; ++e)
                 t->entries[e].u &= keep;
         }
+    }
 
+UPDATE_HISTORY:;
+    // folded histories: shift in `take`, shift out the bit at age L-1
+    u64 ghr = bb->ghr;
+    for (u64 i = 0; i < bb->nbranches; ++i) {
         const b8 take_i = bb->b_infos[i].take;
         for (u64 ci = 1; ci < ncomponents; ++ci) {
             struct tage_table_md *ti = &t->table_mds[ci];
@@ -1760,7 +1779,7 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
             ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take_i, out);
         }
 
-        ghr = (ghr << 1) | take_i;
+        update_ghr(&ghr, take_i);
     }
 
     #undef USE_HCPRED
@@ -1969,7 +1988,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
     for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
         struct tage_table_md *ti = &t->table_mds[ci];
         u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
-        u64 path= path_fold(phr, min(ti->L, t->path_nbits), idx_nbits, ci);
+        u64 path= path_fold(phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
         u64 push_idx    = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
         push->idx[ci]   = push_idx;
 
@@ -2317,9 +2336,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         }
     }
 
-UPDATE_HISTORY:;
-    // folded histories: shift in `take`, shift out the bit at age L-1
-    u64 ghr = bb->ghr;
     for (u64 i = 0; i < ncond_branches; ++i) {
         // periodic u reset (@Note: no effect on accuracy on course workloads; consider dropping)
         if (++t->u_tick % t->u_reset_period == 0) {
@@ -2328,7 +2344,12 @@ UPDATE_HISTORY:;
             for (u64 e = 0; e < ncomponents*nentries_per_c; ++e)
                 t->entries[e].u &= keep;
         }
+    }
 
+UPDATE_HISTORY:;
+    // folded histories: shift in `take`, shift out the bit at age L-1
+    u64 ghr = bb->ghr;
+    for (u64 i = 0; i < bb->nbranches; ++i) {
         const b8 take_i = bb->b_infos[i].take;
         for (u64 ci = 1; ci < ncomponents; ++ci) {
             struct tage_table_md *ti = &t->table_mds[ci];
@@ -2340,7 +2361,7 @@ UPDATE_HISTORY:;
             ti->ft1 = update_fh(ti->ft1, T-1,       (L-1) % (T-1),      take_i, out);
         }
 
-        ghr = (ghr << 1) | take_i;
+        update_ghr(&ghr, take_i);
     }
 
     #undef USE_HCPRED
@@ -2378,6 +2399,7 @@ struct basic_block_trace write_bb_trace(
     pc_t curr_line_pcw = 0;
     u64 ghr = 0;
     u64 phr = 0;
+    u64 GH  = 0;
 
     for (u64 i = 0; i < nb_infos; ++i) {
         const struct branch_info *b_info = &b_infos[i];
@@ -2394,7 +2416,8 @@ struct basic_block_trace write_bb_trace(
                 .nbranches  = 0,
                 .b_infos    = b_info,
                 .ghr        = ghr,
-                .phr        = phr
+                .phr        = phr,
+                .GH         = GH
             };
         }
 
@@ -2408,16 +2431,16 @@ struct basic_block_trace write_bb_trace(
                 .nbranches  = 0,
                 .b_infos    = b_info,
                 .ghr        = ghr,
-                .phr        = phr
+                .phr        = phr,
+                .GH         = GH
             };
         }
 
         // 2. add b_info to the open block, then to the history
         ++open.nbranches; // an uncond takes a slot too
-        if (b_info->cond) {
-            ghr = (ghr << 1) | b_info->take;
-            phr = (phr << 1) | (b_info->pcw & 1);
-        }
+        update_ghr(&ghr, b_info->take);
+        update_phr(&phr, b_info->pcw, b_info->targetw, b_info->take);
+        update_GH(&GH, b_info->pcw, b_info->targetw, b_info->take);
 
         // 3. a taken b_info ends its block; the next starts at the target (ghr/phr include b_info)
         if (b_info->take) {
@@ -2429,7 +2452,8 @@ struct basic_block_trace write_bb_trace(
                 .nbranches  = 0,
                 .b_infos    = b_info + 1,
                 .ghr        = ghr,
-                .phr        = phr
+                .phr        = phr,
+                .GH         = GH
             };
             curr_line_pcw = b_info->targetw & ~align_mask;
         }
@@ -2539,7 +2563,7 @@ int main(int argc, char **argv)
     }
 
     struct gshare gshare_classic= gshare_init(persist, 10, 10);
-    struct gshare gshare_fold   = gshare_init(persist, 10, 32);
+    struct gshare gshare_fold   = gshare_init(persist, 10, 16);
     {
         __Assert(sb_64B3S.align_nbits   <= PCW_NBITS);
         __Assert(sb_64B3S.nbranch_slots > 0);
@@ -2630,8 +2654,7 @@ int main(int argc, char **argv)
     }
 
     // global state
-    u64 ghr = 0; // global history register, up to 64 branches; conditional branches only
-    u64 phr = 0; // path history register, word bits (pc[2]) of pcs of last 64 conditional branches
+    u64 ghr = 0;
     for (u64 i = 0; i < hist.nbranches; ++i) {
         const struct branch_info *b_info = &hist.b_infos[i];
         const pc_t pcw  = b_info->pcw;
@@ -2717,21 +2740,17 @@ int main(int argc, char **argv)
 
                 sc_update(bimodal.scs, idx, scn_next(sc, 2, b_info->take));
             }
-
-            gshare_update(&gshare_classic,  pcw, ghr, b_info->take);
-            gshare_update(&gshare_fold,     pcw, ghr, b_info->take);
         }
+        gshare_update(&gshare_classic,  ghr, b_info);
+        gshare_update(&gshare_fold,     ghr, b_info);
 
-        tage_update(&tage_pure, pcw, b_info);
-        tage_update(&tage_sc_low, pcw, b_info);
-        tage_update(&tage_sc_medium, pcw, b_info);
-        tage_update(&tage_sc_high, pcw, b_info);
+        tage_update(&tage_pure, b_info);
+        tage_update(&tage_sc_low, b_info);
+        tage_update(&tage_sc_medium, b_info);
+        tage_update(&tage_sc_high, b_info);
 
         // update global state
-        if (b_info->cond) {
-            ghr = (ghr << 1) | b_info->take;
-            phr = (phr << 1) | (pcw & 1);
-        }
+        update_ghr(&ghr, b_info->take);
 
     }
 
