@@ -151,8 +151,10 @@ _Static_assert(BIN_NWORDS); // non-zero
 #define PC_NBITS        (__builtin_ctzll(BIN_NBYTES))
 #define PCW_NBITS       (__builtin_ctzll(BIN_NWORDS))
 
+typedef u16 tag_t;          // width of this type has no relation to pc
 typedef u16 pc_t;           // byte address
 typedef u32 pc_overflow_t;  // byte address
+#define TAG_STORAGE_NBITS   (8*sizeof(tag_t))
 #define PC_STORAGE_NBITS    (8*sizeof(pc_t))
 #define PC_STORAGE_MAX      ((u64) ((pc_t)(~0ull)))
 _Static_assert(!(PC_STORAGE_NBITS <  PC_NBITS),     "pc type too small bro");
@@ -343,7 +345,7 @@ struct cpu {
     b8 halt;
     u64 ninsns;
 
-    u64 reg_origin_insn_id[NREGS];
+    u64 reg_origin_insn_id[NREGS]; // @Todo: should track origin through copies (mv, stores->loads)
 };
 
 struct branch_info {
@@ -420,11 +422,10 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
     u32 *reg= cpu->reg;
     u8 *mem = cpu->mem;
     struct insn insn = (struct insn){.raw = ((u32 *)mem)[waddr_from_baddr(cpu->pc)]};
-    insn_info->insn_id  = cpu->ninsns+1;
-    insn_info->pcw      = waddr_from_baddr(cpu->pc);
-    insn_info->is_branch= 0;
-    insn_info->rs1i     = 0;
-    insn_info->rs2i     = 0;
+    *insn_info  = (struct insn_info) { // @Note: implicit 0-clear of unmentioned fields
+        .insn_id= cpu->ninsns + 1,
+        .pcw    = waddr_from_baddr(cpu->pc)
+    };
 
     #define write_reg(rd, v) \
     do { \
@@ -682,7 +683,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
 //     //  1       0        -           miss        (bad)
 //     //  0       -        -           ntake_right (good)
 //     const pc_t set = pcw & mask_from_nbits(btb.nset_bits);
-//     const pc_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
+//     const tag_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
 //     const u64 set_off = set * btb.nways;
 //     const u64 way_mask = mask_from_nbits(btb.nways);
 
@@ -893,9 +894,57 @@ struct tage_table_md {
     u64 fi, ft0, ft1;
 };
 
+// gem5 TAGEBase::F: fold `size` path bits into W bits, rotated by table number `bank` (bank < W, size <= 2W)
+// static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
+// {
+//     A &= mask_from_nbits(size);
+//     u64 A1 = A & mask_from_nbits(W);
+//     u64 A2 = A >> W;
+//     A2 = ((A2 << bank) & mask_from_nbits(W)) + (A2 >> (W - bank));
+//     A  = A1 ^ A2;
+//     return ((A << bank) & mask_from_nbits(W)) + (A >> (W - bank));
+// }
+
+// path_fold that can fold more than once, unlike above (@Todo: slop need to audit)
+static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
+{
+    A &= mask_from_nbits(size);
+    u64 rv = 0;
+    for (u64 i = div_rup(size, W); i--;) {      // oldest chunk first
+        rv ^= (A >> (i*W)) & mask_from_nbits(W);
+        rv  = ((rv << bank) | (rv >> (W - bank))) & mask_from_nbits(W);
+    }
+    return rv;
+}
+
+static void tage_compute_idxs_and_tags(
+    pc_t pcw,
+    u64 phr,
+    u64 path_nbits,
+    u64 idx_nbits,
+    u64 ncomponents,
+    const struct tage_table_md *table_mds,
+
+    u64     *idxs,
+    tag_t   *tags
+)
+{
+    // index and tag for every tagged table
+    for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
+        const struct tage_table_md *ti = &table_mds[ci];
+        u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1; // this is just (ll)abs + 1 btw
+        u64 path= path_fold(phr, min(4*ti->L, path_nbits), idx_nbits, ci);
+        idxs[ci]= (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+        tags[ci]= (pcw ^ ti->ft0 ^ (ti->ft1 << 1))      & mask_from_nbits(ti->tag_nbits);
+    }
+
+    // base is indexed by raw pcw and has no tag
+    idxs[0] = pcw & mask_from_nbits(idx_nbits);
+}
+
 struct tage_entry {
     // shared
-    pc_t tag;
+    tag_t tag;
 
     // tagged component
     u16 vld : 1;
@@ -969,7 +1018,8 @@ struct tage {
     struct sc sc;
 
     // scratch
-    u64 *_tag;
+    u64     *_idx;
+    tag_t   *_tag;
     struct tage_entry **_ti_entries;
 };
 
@@ -981,29 +1031,6 @@ static inline u64 xorshift64(u64 *s)
     x ^= x >> 7;
     x ^= x << 17;
     return *s = x;
-}
-
-// gem5 TAGEBase::F: fold `size` path bits into W bits, rotated by table number `bank` (bank < W, size <= 2W)
-// static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
-// {
-//     A &= mask_from_nbits(size);
-//     u64 A1 = A & mask_from_nbits(W);
-//     u64 A2 = A >> W;
-//     A2 = ((A2 << bank) & mask_from_nbits(W)) + (A2 >> (W - bank));
-//     A  = A1 ^ A2;
-//     return ((A << bank) & mask_from_nbits(W)) + (A >> (W - bank));
-// }
-
-// path_fold that can fold more than once, unlike above (@Todo: slop need to audit)
-static inline u64 path_fold(u64 A, u64 size, u64 W, u64 bank)
-{
-    A &= mask_from_nbits(size);
-    u64 rv = 0;
-    for (u64 i = div_rup(size, W); i--;) {      // oldest chunk first
-        rv ^= (A >> (i*W)) & mask_from_nbits(W);
-        rv  = ((rv << bank) | (rv >> (W - bank))) & mask_from_nbits(W);
-    }
-    return rv;
 }
 
 // silly internal struct only for config (we are doing this because C doesn't have
@@ -1031,6 +1058,7 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
     __Assert(idx_nbits <= PCW_NBITS);
     __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
     __Assert(path_nbits <= 64);
+    __Assert(idx_nbits_ge6(idx_nbits));
 
     tage.ntagged_components = ntagged_components;
     tage.idx_nbits          = idx_nbits;
@@ -1058,7 +1086,7 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
             .ft0        = 0,
             .ft1        = 0
         };
-        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= PC_STORAGE_NBITS); // ft1 width >= 1
+        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= TAG_STORAGE_NBITS); // ft1 width >= 1
     }
     __Assert(tage.table_mds[ncomponents-1].L <= 64); // GH_LEN
 
@@ -1095,6 +1123,7 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
 
     }
 
+    tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
     tage._ti_entries = arena_push_array(a, tage._ti_entries, ncomponents);
     return tage;
@@ -1120,21 +1149,16 @@ void tage_update(struct tage *t, const struct branch_info *b_info)
 
     const u64 nentries_per_c    = 1ull << idx_nbits;
 
-    // index and tag for every tagged table
-    for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
-        struct tage_table_md *ti = &t->table_mds[ci];
-        u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1; // this is just (ll)abs + 1 btw
-        u64 path= path_fold(t->phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
-        u64 idx = (pcw ^ (pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+    tage_compute_idxs_and_tags(
+        // in
+        pcw, t->phr, t->path_nbits, t->idx_nbits, ncomponents, t->table_mds,
+        // out
+        t->_idx, t->_tag
+    );
+    for (u64 ci = 0; ci < ncomponents; ++ci)
+        t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + t->_idx[ci]];
 
-        t->_tag[ci] = (pcw ^ ti->ft0 ^ (ti->ft1 << 1))  & mask_from_nbits(ti->tag_nbits);
-
-        t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + idx];
-    }
-    // base is indexed by raw pcw
-    t->_ti_entries[0]   = &t->entries[pcw & mask_from_nbits(idx_nbits)];
-
-    u64 *tag = t->_tag;
+    tag_t *tag = t->_tag;
     struct tage_entry **ti_entries = t->_ti_entries;
 
     // 1. lookup phase
@@ -1441,7 +1465,7 @@ struct sub_block_shape {
 // or at the next alignment boundary; also the maximum size of the bb
 struct bb_tage_entry {
     // shared
-    pc_t tag;
+    tag_t tag;
     pc_t woff;  // word offset of exit branch (pcw[align_nbits-1:0])
                 // @Note/@Test: Seznec uses branch ordinals instead but I like this because it's stable to branches re-ordering
     u16 vld : 1;
@@ -1475,7 +1499,8 @@ struct bb_tage {
     u64 ndecode_resteers;
 
     // scratch
-    u64 *_tag;
+    u64     *_idx;
+    tag_t   *_tag;
     struct bb_tage_entry **_ti_entries;
 };
 
@@ -1490,7 +1515,6 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     const u64 ncomponents   = ntagged_components+1;
     __Assert(ntagged_components > 0);
     __Assert(mask_fits_u64(ncomponents)); // establish assumption
-    __Assert(idx_nbits_ge6(idx_nbits));
     __Assert(idx_nbits <= PCW_NBITS);
     __Assert(ntagged_components < idx_nbits); // path_fold rotates by table number < W
     __Assert(path_nbits <= 64);
@@ -1521,7 +1545,7 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
             .ft0        = 0,
             .ft1        = 0
         };
-        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= PC_STORAGE_NBITS); // ft1 width >= 1
+        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= TAG_STORAGE_NBITS); // ft1 width >= 1
     }
     __Assert(tage.table_mds[ncomponents-1].L <= 64); // GH_LEN
 
@@ -1530,6 +1554,7 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     tage.rng            = cfg->rng_seed;
     tage.nflushes       = 0;
 
+    tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
     tage._ti_entries = arena_push_array(a, tage._ti_entries, ncomponents);
     return tage;
@@ -1565,21 +1590,16 @@ void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struc
     // 2. (more important) clock period relief; unlike alt_ci, hcpred_ci is independent of provider_ci
     const u64 nentries_per_c    = 1ull << idx_nbits;
 
-    // index and tag for every tagged table
-    for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
-        struct tage_table_md *ti = &t->table_mds[ci];
-        u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
-        u64 path= path_fold(phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
-        u64 idx = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
+    tage_compute_idxs_and_tags(
+        // in
+        entry_pcw, phr, t->path_nbits, t->idx_nbits, ncomponents, t->table_mds,
+        // out
+        t->_idx, t->_tag
+    );
+    for (u64 ci = 0; ci < ncomponents; ++ci)
+        t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + t->_idx[ci]];
 
-        t->_tag[ci] = (entry_pcw ^ ti->ft0 ^ (ti->ft1 << 1))  & mask_from_nbits(ti->tag_nbits);
-
-        t->_ti_entries[ci]= &t->entries[ci*nentries_per_c + idx];
-    }
-    // base is indexed by raw pcw
-    t->_ti_entries[0]   = &t->entries[entry_pcw & mask_from_nbits(idx_nbits)];
-
-    u64 *tag = t->_tag;
+    tag_t *tag = t->_tag;
     struct bb_tage_entry **ti_entries = t->_ti_entries;
 
     // 1. lookup phase
@@ -1848,8 +1868,8 @@ UPDATE_HISTORY:;
 struct ahead_queue_el {
     // struct bb_tage_entry lookup[MAX_NCOMPONENTS][1<<LOG2_MAX_NFULL_CODES];
     struct bb_tage_entry *lookup; // lookup[ncomponents][nfull_codes];
-    u64 *idx; // idx[ncomponents];
-    u64 *tag; // tag[ncomponents];
+    u64     *idx; // idx[ncomponents];
+    tag_t   *tag; // tag[ncomponents];
 
     // answer key
     struct basic_block real_sb;
@@ -1867,7 +1887,9 @@ struct ahead_queue {
 struct _ahead_bb_tage_config {
     struct _tage_config tage_cfg;
     struct sub_block_shape sb_shape;
-    const u64 ahead_ncycles;
+    const u64 base_ahead_ncycles;   // recommend 0 (combinational)
+    const u64 tc_ahead_ncycles;     // recommend 2 <tc := tagged component>
+    const u64 sc_ahead_ncycles;     // recommend 1
 };
 
 struct ahead_bb_tage {
@@ -1878,7 +1900,11 @@ struct ahead_bb_tage {
     u64 u_reset_period; // conditional branches between u-column resets (256K in the 2006 paper)
 
     struct sub_block_shape sb_shape;
-    u64 ahead_ncycles;
+    u64 base_ahead_ncycles;
+    u64 tc_ahead_ncycles;
+    u64 sc_ahead_ncycles;
+    u64 max_ahead_ncycles;
+    // u64 ahead_ncycles;
     // u64 select_ncycles; // not really used except in setup
     // u64 lookup_ncycles; // not really used except in setup
 
@@ -1894,8 +1920,6 @@ struct ahead_bb_tage {
     u64 ndecode_resteers;
 
     // scratch
-    // u64 *_tag;
-    // struct bb_tage_entry **_ti_entries;
     struct bb_tage_entry **_lookup_ti_entries;
     struct bb_tage_entry **_update_ti_entries;
 
@@ -1933,19 +1957,19 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     //     // ahead_ncycles = 0 := predict the current block
     //     // ahead_ncycles = 1 := predict the next block (1 block outcome, current, unknown)
     //     // ahead_ncycles = n := predict n blocks into the future (n block outcomes unknown)
-    const u64 ahead_ncycles= cfg->ahead_ncycles;
-    tage.ahead_ncycles = cfg->ahead_ncycles;
+    const u64 max_ahead_ncycles = max(cfg->base_ahead_ncycles, max(cfg->tc_ahead_ncycles, cfg->sc_ahead_ncycles));
+    tage.max_ahead_ncycles = max_ahead_ncycles;
 
     const struct sub_block_shape *sb_shape = &cfg->sb_shape;
     tage.sb_shape = cfg->sb_shape;
     const u64 nsb_codes = sb_shape->nbranch_slots + 1;
     u64 nfull_codes = 1;
-    for (u64 left = ahead_ncycles; left--;)
+    for (u64 left = max_ahead_ncycles; left--;)
         nfull_codes *= nsb_codes;
 
     {
         struct ahead_queue *q = &tage.q;
-        const u64 queue_depth       = rup_pow2(ahead_ncycles+1);
+        const u64 queue_depth       = rup_pow2(max_ahead_ncycles+1);
         const u64 log2_queue_depth  = __builtin_ctzll(queue_depth);
         q->depth = queue_depth;
         q->log2_depth = log2_queue_depth;
@@ -1954,8 +1978,8 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
         q->els = arena_push_array(a, q->els, queue_depth);
 
         struct bb_tage_entry *lookup_base = arena_push_array(a, lookup_base, queue_depth*ncomponents*nfull_codes);
-        u64 *idx_base = arena_push_array(a, idx_base, queue_depth*ncomponents);
-        u64 *tag_base = arena_push_array(a, tag_base, queue_depth*ncomponents);
+        u64     *idx_base = arena_push_array(a, idx_base, queue_depth*ncomponents);
+        tag_t   *tag_base = arena_push_array(a, tag_base, queue_depth*ncomponents);
         for (u64 i = 0; i < queue_depth; ++i) {
             q->els[i].idx   = idx_base;
             q->els[i].tag   = tag_base;
@@ -1987,7 +2011,7 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
             .ft0        = 0,
             .ft1        = 0
         };
-        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= PC_STORAGE_NBITS); // ft1 width >= 1
+        __Assert(tage.table_mds[ci].tag_nbits >= 2 && tage.table_mds[ci].tag_nbits <= TAG_STORAGE_NBITS); // ft1 width >= 1
     }
     __Assert(tage.table_mds[ncomponents-1].L <= 64); // GH_LEN
 
@@ -2012,9 +2036,9 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         // e.g. if nbranch_slots = 3, codes = [0..3], where:
         //  - 0 ≤ i < 3 := exit (take) at branch slot i
         //  - i = 3     := fallthrough
-    const u64 ahead_ncycles = t->ahead_ncycles;
+    const u64 max_ahead_ncycles = t->max_ahead_ncycles;
     u64 nfull_codes = 1;
-    for (u64 left = ahead_ncycles; left--;)
+    for (u64 left = max_ahead_ncycles; left--;)
         nfull_codes *= nsb_codes;
 
     struct ahead_queue *q = &t->q;
@@ -2044,26 +2068,20 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
     const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
 
     // index and tag for every tagged table
-    for (u64 ci = 1; ci < ncomponents; ++ci) { // ci := component_index (0 base, t1 first tagged table, ...)
-        struct tage_table_md *ti = &t->table_mds[ci];
-        u64 sh  = (idx_nbits > ci ? idx_nbits - ci : ci - idx_nbits) + 1;
-        u64 path= path_fold(phr, min(4*ti->L, t->path_nbits), idx_nbits, ci);
-        u64 push_idx    = (entry_pcw ^ (entry_pcw >> sh) ^ ti->fi ^ path)   & mask_from_nbits(idx_nbits);
-        push->idx[ci]   = push_idx;
-
-        push->tag[ci]   = (entry_pcw ^ ti->ft0 ^ (ti->ft1 << 1))            & mask_from_nbits(ti->tag_nbits);
-
-        memcpy(&push->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push_idx*nfull_codes], nfull_codes*sizeof(*push->lookup));
-    }
-    // base is indexed by raw pcw
-    push->idx[0] = entry_pcw & mask_from_nbits(idx_nbits);
-    memcpy(push->lookup, &t->entries[push->idx[0]*nfull_codes], nfull_codes*sizeof(*push->lookup));
+    tage_compute_idxs_and_tags(
+        // in
+        entry_pcw, phr, t->path_nbits, t->idx_nbits, ncomponents, t->table_mds,
+        // out
+        push->idx, push->tag
+    );
+    for (u64 ci = 0; ci < ncomponents; ++ci)
+        memcpy(&push->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push->idx[ci]*nfull_codes], nfull_codes*sizeof(*push->lookup));
     push->real_sb = *bb;
     ++q->tail;
 
     const u64 used = q->tail - q->head;
-    __Assert(used <= (ahead_ncycles+1));
-    if (used < (ahead_ncycles+1))
+    __Assert(used <= (max_ahead_ncycles+1));
+    if (used < (max_ahead_ncycles+1))
         goto UPDATE_HISTORY;
 
     // outcomes of the ahead_ncycles sub-blocks from pull up to (but excluding) the current one, oldest first
@@ -2095,9 +2113,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         t->_update_ti_entries[ci] = &t->entries     [ci*nentries_per_c  + pull->idx[ci]*nfull_codes + full_code];
     }
 
-    // u64 *tag = t->_tag;
-    // struct bb_tage_entry **ti_entries = t->_ti_entries;
-    // u64 *tag = pull->tag;
     struct bb_tage_entry **lookup_ti_entries = t->_lookup_ti_entries;
     struct bb_tage_entry **update_ti_entries = t->_update_ti_entries;
 
@@ -2637,8 +2652,8 @@ int main(int argc, char **argv)
             ++branch_trace.nbranches;
         }
     }
-    // if (branch_trace.nbranches < 1000)
-    //     return 0;
+    if (branch_trace.nbranches < 1000)
+        return 0;
 
     const struct sub_block_shape sb_64B3S  = {
         .align_nbits    = 4, // log2(64B / (4B/word)) = 4
@@ -2741,7 +2756,7 @@ int main(int argc, char **argv)
             //  1       0        -           miss        (bad)
             //  0       -        -           ntake_right (good)
             const pc_t set = pcw & mask_from_nbits(btb.nset_bits);
-            const pc_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
+            const tag_t tag = (pcw >> btb.nset_bits) & mask_from_nbits(btb.ntag_bits);
             const u64 set_off = set * btb.nways;
             const u64 way_mask = mask_from_nbits(btb.nways);
 
@@ -2822,7 +2837,8 @@ int main(int argc, char **argv)
     }
 
     // >>>> 2b): non-deterministic predictors
-    #define NRNG_SEEDS 16
+    // #define NRNG_SEEDS 16
+    #define NRNG_SEEDS 64
     u64 tage_pure_nflushes      [NRNG_SEEDS];
     u64 tage_sc_low_nflushes    [NRNG_SEEDS];
     u64 tage_sc_medium_nflushes [NRNG_SEEDS];
@@ -2860,9 +2876,11 @@ int main(int argc, char **argv)
 
             bb_tage = bb_tage_init(backing_rng_predictors, &cfg);
             const struct _ahead_bb_tage_config ahead_cfg = {
-                .tage_cfg       = cfg,
-                .sb_shape       = sb_64B3S,
-                .ahead_ncycles  = 2
+                .tage_cfg           = cfg,
+                .sb_shape           = sb_64B3S,
+                .base_ahead_ncycles = 2,
+                .tc_ahead_ncycles   = 2,
+                .sc_ahead_ncycles   = 2
             };
             ahead_bb_tage = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
 
