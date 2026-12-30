@@ -342,6 +342,8 @@ struct cpu {
 
     b8 halt;
     u64 ninsns;
+
+    u64 reg_origin_insn_id[NREGS];
 };
 
 struct branch_info {
@@ -359,16 +361,55 @@ struct branch_info {
 
 // cpu info export
 struct insn_info {
+    u64 insn_id;// 0 is reserved as null sentinel
+    pc_t pcw;   // instructions are word-aligned (in base risc-v)
+
     b8 is_branch;
-    struct branch_info branch_info;
+    struct insn_info_branch {
+        pc_t targetw;
+
+        u8 take     : 1;
+        u8 cond     : 1;
+        u8 jalr     : 1;
+        u8 hint_ret : 1;
+        u8 hint_call: 1;
+        // hints are from riscv-unprivileged manual, 2.5.1
+        // both hints are active iff (is_rd && is_rs1 && !eq) --> pop, then push
+    } branch;
+
+    u8 rs1i; u64 rs1_origin_insn_id;
+    u8 rs2i; u64 rs2_origin_insn_id;
 };
 
+// @Todo: record how often the exit changes from a sub-block
 struct trace_info {
-    // @Todo: add non-branch specific fields... eventually...
-    u64 nexecs;         // 0 means never executed
-    u64 ntakes;         // 0 means never taken
-    u64 first_exec_idx; // into hist.b_infos; valid iff nexecs > 0
-    u64 first_take_idx; // into hist.b_infos; valid iff ntakes > 0
+    u64 first_exec_insn_id;
+    u64 nexecs;
+
+    b8 is_branch;
+    struct {
+        u8 cond     : 1;
+        u8 jalr     : 1;
+        u8 hint_ret : 1;
+        u8 hint_call: 1;
+        u8 taken_targetw_ever_changed : 1;
+
+        u64 first_take_idx; // into branch_trace.b_infos; valid iff ntakes > 0
+        pc_t first_taken_targetw;
+        u64 ntakes;         // 0 means never taken
+
+        // u64 src_last_changer_min_distance_ninsns;
+        //     // e.g. if and only if the branch at pc 4 is not taken *at least once*, the "min distance last writer" of pc 12's
+        //     // source r2 is pc 8, else pc 0
+        //     // pc  |  insn
+        //     //  0  |  r2 <- 1;
+        //     //  4  |  beq ..., dst
+        //     //  8  |  r2 <- 2;
+        //     // 12  |  dst: r3 <- r1 + r2;
+        //     //
+        //     // A writer is a "changer" if (this is instruction-specific) its write to the register affected anything
+        //     // in the execution of the current instruction (e.g write the same value as last time)
+    } branch;
 };
 
 void step(struct cpu *cpu, struct insn_info *insn_info)
@@ -379,23 +420,34 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
     u32 *reg= cpu->reg;
     u8 *mem = cpu->mem;
     struct insn insn = (struct insn){.raw = ((u32 *)mem)[waddr_from_baddr(cpu->pc)]};
-    insn_info->is_branch = 0;
+    insn_info->insn_id  = cpu->ninsns+1;
+    insn_info->pcw      = waddr_from_baddr(cpu->pc);
+    insn_info->is_branch= 0;
+    insn_info->rs1i     = 0;
+    insn_info->rs2i     = 0;
+
+    #define write_reg(rd, v) \
+    do { \
+        cpu->reg_origin_insn_id[(rd)] = (insn_info->insn_id); \
+        cpu->reg[(rd)] = (v); \
+    } while (0)
+    #define read_rs1(r) (insn_info->rs1i = (r), insn_info->rs1_origin_insn_id = cpu->reg_origin_insn_id[(r)], cpu->reg[(r)])
+    #define read_rs2(r) (insn_info->rs2i = (r), insn_info->rs2_origin_insn_id = cpu->reg_origin_insn_id[(r)], cpu->reg[(r)])
 
     const pc_overflow_t pc_p4 = cpu->pc + 4;
     pc_overflow_t pc_n = pc_p4;
     switch (insn.opcode) {
     default:        __Trap_and_print("unknown opcode");
-    case OP_LUI:    reg[insn.u.rd] = signext_uimm(insn);      break;
-    case OP_AUIPC:  reg[insn.u.rd] = cpu->pc + signext_uimm(insn); break;
+    case OP_LUI:    write_reg(insn.u.rd, signext_uimm(insn));           break;
+    case OP_AUIPC:  write_reg(insn.u.rd, cpu->pc + signext_uimm(insn)); break;
     case OP_JAL: {
         u8 rdi = insn.i.rd;
 
         pc_n = cpu->pc + signext_jimm(insn);
-        reg[rdi] = pc_p4;
+        write_reg(rdi, pc_p4);
 
-        insn_info->is_branch    = 1;
-        insn_info->branch_info  = (struct branch_info){
-            .pcw        = waddr_from_baddr(cpu->pc),
+        insn_info->is_branch= 1;
+        insn_info->branch   = (struct insn_info_branch) {
             .targetw    = waddr_from_baddr(pc_n),
             .cond       = 0,
             .take       = 1,
@@ -408,15 +460,14 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         u8 rdi  = insn.i.rd;
         u8 rs1i = insn.i.rs1;
 
-        pc_n = (reg[rs1i] + signext_iimm(insn)) & ~1;
-        reg[rdi] = pc_p4;
+        pc_n = (read_rs1(rs1i) + signext_iimm(insn)) & ~1;
+        write_reg(rdi, pc_p4);
 
         b8 is_rdi   = is_link(rdi);
         b8 is_rs1i  = is_link(rs1i);
         b8 eq       = rdi == rs1i;
-        insn_info->is_branch    = 1;
-        insn_info->branch_info  = (struct branch_info){
-            .pcw        = waddr_from_baddr(cpu->pc),
+        insn_info->is_branch= 1;
+        insn_info->branch   = (struct insn_info_branch) {
             .targetw    = waddr_from_baddr(pc_n),
             .cond       = 0,
             .take       = 1,
@@ -428,8 +479,8 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
     }
     case OP_BRANCH: {
         u32 target = cpu->pc + signext_bimm(insn);
-        u32 rs1 = reg[insn.b.rs1];
-        u32 rs2 = reg[insn.b.rs2];
+        u32 rs1 = read_rs1(insn.b.rs1);
+        u32 rs2 = read_rs2(insn.b.rs2);
         b8 take;
         switch (insn.b.funct3) {
         default:            __Trap_and_print("unknown branch funct3");
@@ -443,9 +494,8 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         pc_n = take ? target : pc_p4;
         __Assert(is_valid_pc(target));
 
-        insn_info->is_branch    = 1;
-        insn_info->branch_info  = (struct branch_info){
-            .pcw    = waddr_from_baddr(cpu->pc),
+        insn_info->is_branch= 1;
+        insn_info->branch   = (struct insn_info_branch) {
             .targetw= waddr_from_baddr(target),
             .cond   = 1,
             .take   = take
@@ -453,7 +503,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         break;
     }
     case OP_LOAD: {
-        u32 addr = reg[insn.i.rs1] + signext_iimm(insn);
+        u32 addr = read_rs1(insn.i.rs1) + signext_iimm(insn);
         __Assert((insn.i.funct3 & 0b11) != 0b11);
         u32 size = 1u << (insn.i.funct3 & 0b11);            // LB/LBU 1, LH/LHU 2, LW 4
         __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
@@ -468,12 +518,12 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         case FUNCT3_LBU:                    break;
         case FUNCT3_LHU:                    break;
         }
-        reg[insn.i.rd] = v;
+        write_reg(insn.i.rd, v);
         break;
     }
     case OP_STORE: {
-        u32 v = reg[insn.s.rs2];
-        u32 addr = reg[insn.s.rs1] + signext_simm(insn);
+        u32 v = read_rs2(insn.s.rs2);
+        u32 addr = read_rs1(insn.s.rs1) + signext_simm(insn);
         __Assert(insn.s.funct3 <= FUNCT3_SW);
         u32 size = 1u << insn.s.funct3;                     // SB 1, SH 2, SW 4
         __Assert(addr <= BIN_NBYTES - size && (addr & (size - 1)) == 0);
@@ -482,7 +532,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
     }
     case OP_IMM: {
         u32 imm = signext_iimm(insn);
-        u32 rs1 = reg[insn.i.rs1];
+        u32 rs1 = read_rs1(insn.i.rs1);
         u32 shamt = (insn.raw >> 20) & 0b11111;
         u32 v;
         switch (insn.i.funct3) {
@@ -500,12 +550,12 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
         :   rs1         >> shamt;   // SRLI
             break;
         }
-        reg[insn.i.rd] = v;
+        write_reg(insn.i.rd, v);
         break;
     }
     case OP_R: {
-        u32 rs1 = reg[insn.r.rs1];
-        u32 rs2 = reg[insn.r.rs2];
+        u32 rs1 = read_rs1(insn.r.rs1);
+        u32 rs2 = read_rs2(insn.r.rs2);
         u32 shamt = rs2 & 0b11111;
         u32 v;
         switch (insn.r.funct7) {
@@ -535,7 +585,7 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
             }
             break;
         }
-        reg[insn.r.rd] = v;
+        write_reg(insn.r.rd, v);
         break;
     }
     case OP_FENCE:
@@ -549,12 +599,16 @@ void step(struct cpu *cpu, struct insn_info *insn_info)
     }
 
     reg[0] = 0;
+    cpu->reg_origin_insn_id[0] = 0;
     __Assert(is_valid_pc(pc_n));
     cpu->pc = (pc_t)pc_n;
     ++cpu->ninsns;
 
     #undef is_link
     #undef is_valid_pc
+    #undef write_reg
+    #undef read_rs1
+    #undef read_rs2
 }
 
 
@@ -1964,7 +2018,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         nfull_codes *= nsb_codes;
 
     struct ahead_queue *q = &t->q;
-    const u64 queue_depth = q->depth;
     struct ahead_queue_el *pull = &q->els[q->head & mask_from_nbits(q->log2_depth)];
     struct ahead_queue_el *push = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
 
@@ -2044,8 +2097,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 
     // u64 *tag = t->_tag;
     // struct bb_tage_entry **ti_entries = t->_ti_entries;
-    u64 *idx = pull->idx;
-    u64 *tag = pull->tag;
+    // u64 *tag = pull->tag;
     struct bb_tage_entry **lookup_ti_entries = t->_lookup_ti_entries;
     struct bb_tage_entry **update_ti_entries = t->_update_ti_entries;
 
@@ -2058,7 +2110,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 #endif
         for (u64 ci = ncomponents-1; ci >= 1; --ci) {
             const struct bb_tage_entry *e = lookup_ti_entries[ci];
-            if (e->vld && tag[ci] == e->tag) {
+            if (e->vld && pull->tag[ci] == e->tag) {
                 // hit
                 if (provider_ci && !alt_ci)
                     alt_ci = ci;
@@ -2113,11 +2165,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         }
 
         const b8 pred_right       = pred_end_pcw      == real_end_pcw;
-        const b8 provider_right   = provider_end_pcw  == real_end_pcw;
-        const b8 alt_right        = alt_end_pcw       == real_end_pcw;
-#ifdef USE_HCPRED
-        const b8 hcpred_right     = hcpred_end_pcw    == real_end_pcw;
-#endif
         t->nflushes += !pred_right;
 
         if (pred_end_pcw < real_end_pcw) {
@@ -2211,7 +2258,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 #endif
         for (u64 ci = ncomponents-1; ci >= 1; --ci) {
             const struct bb_tage_entry *e = update_ti_entries[ci];
-            if (e->vld && tag[ci] == e->tag) {
+            if (e->vld && pull->tag[ci] == e->tag) {
                 // hit
                 if (provider_ci && !alt_ci)
                     alt_ci = ci;
@@ -2327,7 +2374,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 
             if (alloc_ci) {
                 *update_ti_entries[alloc_ci] = (struct bb_tage_entry) {
-                    .tag    = tag[alloc_ci],
+                    .tag    = pull->tag[alloc_ci],
                     .woff   = last_cond_branch_woff,
                     .ctr    = take ? SC3_WT : SC3_WN,
                     .u      = 0, // strong not useful
@@ -2533,17 +2580,11 @@ int main(int argc, char **argv)
     // u64 ncold_target_misses     = 0;
 
     struct branch_history {
-        u64 nbranches;
         struct branch_info *b_infos;
-
-        // miscellaneous counters
-        u64 ncond;
-        u64 njalr;
-        u64 nhint_ret;
-        u64 nhint_call;
-    } hist = {
-        .nbranches  = 0,
-        .b_infos    = arena_align(persist, __alignof__(*hist.b_infos))
+        u64 nbranches;
+    } branch_trace = {
+        .b_infos    = arena_align(persist, __alignof__(*branch_trace.b_infos)),
+        .nbranches  = 0
     };
 
     /* @WARNING: do not allocate to persist until the step loop ends */
@@ -2551,38 +2592,60 @@ int main(int argc, char **argv)
     for (struct insn_info insn_info; cpu.ninsns < max_ninsns && !cpu.halt;) {
         step(&cpu, &insn_info);
 
-        if (insn_info.is_branch) {
-            const struct branch_info *b_info = &insn_info.branch_info;
+        const pc_t pcw      = insn_info.pcw;
+        const u64 insn_id   = insn_info.insn_id;
+        struct trace_info *t= &t_infos[pcw];
 
-            struct trace_info *dst = &t_infos[b_info->pcw];
-            if (dst->nexecs == 0)
-                dst->first_exec_idx = hist.nbranches;
-            if (dst->ntakes == 0 && b_info->take)
-                dst->first_take_idx = hist.nbranches;
-            ++dst->nexecs;
-            dst->ntakes += b_info->take;
+        if (t->first_exec_insn_id == 0)
+            t->first_exec_insn_id = insn_id;
+        ++t->nexecs;
+
+        t->is_branch = insn_info.is_branch;
+        if (insn_info.is_branch) {
+            const struct insn_info_branch *insn_info_b = &insn_info.branch;
+            t->branch.cond      = insn_info_b->cond;
+            t->branch.jalr      = insn_info_b->jalr;
+            t->branch.hint_ret  = insn_info_b->hint_ret;
+            t->branch.hint_call = insn_info_b->hint_call;
+
+            if (insn_info_b->take) {
+                if (t->branch.ntakes == 0) {
+                    t->branch.first_take_idx        = branch_trace.nbranches;
+                    t->branch.first_taken_targetw   = insn_info_b->targetw;
+                } else {
+                    t->branch.taken_targetw_ever_changed |= (insn_info_b->targetw != t->branch.first_taken_targetw);
+                }
+
+                t->branch.ntakes += insn_info_b->take;
+
+            }
 
             // if (b_info->take && !bitvector_qry(branches_seen, b_info->pcw)) {
             //     bitvector_set(branches_seen, b_info->pcw);
             //     ++ncold_target_misses;
             // }
 
-            *(struct branch_info *)arena_push_one(persist, hist.b_infos) = insn_info.branch_info;
-            ++hist.nbranches;
-
-            hist.ncond      += b_info->cond;
-            hist.njalr      += b_info->jalr;
-            hist.nhint_ret  += b_info->hint_ret;
-            hist.nhint_call += b_info->hint_call;
+            *(struct branch_info *)arena_push_one(persist, branch_trace.b_infos) = (struct branch_info) {
+                .pcw        = pcw,
+                .targetw    = insn_info_b->targetw,
+                .take       = insn_info_b->take,
+                .cond       = insn_info_b->cond,
+                .jalr       = insn_info_b->jalr,
+                .hint_ret   = insn_info_b->hint_ret,
+                .hint_call  = insn_info_b->hint_call
+            };
+            ++branch_trace.nbranches;
         }
     }
+    // if (branch_trace.nbranches < 1000)
+    //     return 0;
 
     const struct sub_block_shape sb_64B3S  = {
         .align_nbits    = 4, // log2(64B / (4B/word)) = 4
         .nbranch_slots  = 3
     };
-    // struct basic_block_trace bb_trace       = write_bb_trace(persist, hist.b_infos, hist.nbranches, NULL);
-    struct basic_block_trace sb_64B3S_trace = write_bb_trace(persist, hist.b_infos, hist.nbranches, &sb_64B3S);
+    // struct basic_block_trace bb_trace       = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, NULL);
+    struct basic_block_trace sb_64B3S_trace = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, &sb_64B3S);
 
     // >> PHASE 2: replay traces
     // >>>> 2a): deterministic predictors
@@ -2665,8 +2728,8 @@ int main(int argc, char **argv)
 
     // global state
     u64 ghr = 0;
-    for (u64 i = 0; i < hist.nbranches; ++i) {
-        const struct branch_info *b_info = &hist.b_infos[i];
+    for (u64 i = 0; i < branch_trace.nbranches; ++i) {
+        const struct branch_info *b_info = &branch_trace.b_infos[i];
         const pc_t pcw  = b_info->pcw;
         const pc_t tgtw = b_info->targetw;
 
@@ -2759,7 +2822,7 @@ int main(int argc, char **argv)
     }
 
     // >>>> 2b): non-deterministic predictors
-    #define NRNG_SEEDS 32
+    #define NRNG_SEEDS 16
     u64 tage_pure_nflushes      [NRNG_SEEDS];
     u64 tage_sc_low_nflushes    [NRNG_SEEDS];
     u64 tage_sc_medium_nflushes [NRNG_SEEDS];
@@ -2770,7 +2833,7 @@ int main(int argc, char **argv)
         struct arena *backing_rng_predictors = arena_alloc(64*GB, 1*MB);
 
         for (u64 i = 0; i < NRNG_SEEDS; ++i) {
-            const u64 rng_seed = inthash_mix(i);
+            const u64 rng_seed = inthash_mix(i+1);
 
             struct tage tage_pure               = {0};
             struct tage tage_sc_low             = {0};
@@ -2803,10 +2866,8 @@ int main(int argc, char **argv)
             };
             ahead_bb_tage = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
 
-            for (u64 i = 0; i < hist.nbranches; ++i) {
-                const struct branch_info *b_info = &hist.b_infos[i];
-                const pc_t pcw  = b_info->pcw;
-                const pc_t tgtw = b_info->targetw;
+            for (u64 i = 0; i < branch_trace.nbranches; ++i) {
+                const struct branch_info *b_info = &branch_trace.b_infos[i];
 
                 tage_update(&tage_pure, b_info);
                 tage_update(&tage_sc_low, b_info);
@@ -2833,46 +2894,49 @@ int main(int argc, char **argv)
         arena_release(backing_rng_predictors);
     }
 
-    // u64 ncond       = 0;
-    // u64 njalr       = 0;
-    // u64 nhint_ret   = 0;
-    // u64 nhint_call  = 0;
+    u64 ncond       = 0;
+    u64 njalr       = 0;
+    u64 nhint_ret   = 0;
+    u64 nhint_call  = 0;
     u64 ncold_target_misses = 0;
     for (u64 w = 0; w < BIN_NWORDS; ++w) {
-        const struct trace_info *t_info = & t_infos[w];
-        ncold_target_misses += t_info->ntakes != 0;
-            // in a perfect target predictor, a taken branch
-            // 1. misses unavoidably on the first encounter
-            // 2. hits on each subsequent encounter
+        const struct trace_info *t_info = &t_infos[w];
+        if (t_info->is_branch) {
+            ncold_target_misses += t_info->branch.ntakes != 0;
+                // in a perfect target predictor, a taken branch
+                // 1. misses unavoidably on the first encounter
+                // 2. hits on each subsequent encounter
 
-        // const u64 nexecs = t_info->nexecs;
-        // if (t_info->cond)       ncond       += nexecs;
-        // if (t_info->jalr)      njalr       += nexecs;
-        // if (t_info->hint_ret)  nhint_ret   += nexecs;
-        // if (t_info->hint_call) nhint_call  += nexecs;
+            const u64 nexecs = t_info->nexecs;
+
+            if (t_info->branch.cond)        ncond       += nexecs;
+            if (t_info->branch.jalr)        njalr       += nexecs;
+            if (t_info->branch.hint_ret)    nhint_ret   += nexecs;
+            if (t_info->branch.hint_call)   nhint_call  += nexecs;
+
+            // if (t_info->branch.taken_targetw_ever_changed)
+            //     printf("0x%8x\n", w << 2);j
+
+        }
     }
-    // __Assert(hist.nconds == nconds);
-    // __Assert(hist.njalr == njalr);
-    // __Assert(hist.nhint_ret == nhint_ret);
-    // __Assert(hist.nhint_call == nhint_call);
 
-    // if (hist.nbranches < 1000)
+    // if (branch_trace.nbranches < 1000)
     //     return 0;
     printf("ninsns:     %8llu\n", cpu.ninsns);
-    printf("  branches: %8llu\n", hist.nbranches);
-    printf("    cond:   %8llu\n", hist.ncond);
-    printf("    uncond: %8llu\n", hist.nbranches-hist.ncond);
-    printf("      jalr: %8llu\n", hist.njalr);
-    printf("      ret:  %8llu\n", hist.nhint_ret);
-    printf("      call: %8llu\n", hist.nhint_call);
+    printf("  branches: %8llu\n", branch_trace.nbranches);
+    printf("    cond:   %8llu\n", ncond);
+    printf("    uncond: %8llu\n", branch_trace.nbranches-ncond);
+    printf("      jalr: %8llu\n", njalr);
+    printf("      ret:  %8llu\n", nhint_ret);
+    printf("      call: %8llu\n", nhint_call);
     printf("\n");
     const u64 btb_nbad  = btb.stats[0b110] + btb.stats[0b100] + btb.stats[0b101];
-    const u64 btb_ngood = hist.nbranches - btb_nbad;
+    const u64 btb_ngood = branch_trace.nbranches - btb_nbad;
     const u64 btb_ntake = btb.stats[0b100] + btb.stats[0b110] + btb.stats[0b111]; // number taken, not not-taken
     printf("btb:take_acc:      %.2lf%%\n", 100.0 * (f64)btb.stats[0b111] / (f64)btb_ntake);
-    printf("    good_rate:     %.2lf%%\n", 100.0 * ((f64)btb_ngood / (f64)hist.nbranches));
+    printf("    good_rate:     %.2lf%%\n", 100.0 * ((f64)btb_ngood / (f64)branch_trace.nbranches));
     printf("    warm_take_acc: %.2lf%% (%llu cold misses excluded)\n", 100.0 * (f64)btb.stats[0b111] / ((f64)btb_ntake - ncold_target_misses), ncold_target_misses);
-    printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)hist.nbranches - ncold_target_misses)));
+    printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)branch_trace.nbranches - ncold_target_misses)));
     printf("\n");
 
     #define print_stats(name, x) printf("%-15s %5llu\n", #name ":", (u64)(x))
@@ -2897,16 +2961,16 @@ int main(int argc, char **argv)
     #undef print_stats
 
     // printf("\n");
-    // printf("always_take:    %.2lf%%\n",     100.0*(f64)always_take_nflushes     / (f64)hist.ncond);
-    // printf("always_ntake:   %.2lf%%\n",     100.0*(f64)always_ntake_nflushes    / (f64)hist.ncond);
-    // printf("bimodal:        %.2lf%%\n",     100.0*(f64)bimodal.nflushes         / (f64)hist.ncond);
-    // printf("gshare_classic: %.2lf%%\n",     100.0*(f64)gshare_classic.nflushes  / (f64)hist.ncond);
-    // printf("gshare_fold:    %.2lf%%\n",     100.0*(f64)gshare_fold.nflushes     / (f64)hist.ncond);
-    // printf("tage_pure:      %.2lf%%\n",     100.0*(f64)tage_pure.nflushes       / (f64)hist.ncond);
-    // printf("tage_sc_low:    %.2lf%%\n",     100.0*(f64)tage_sc_low.nflushes     / (f64)hist.ncond);
-    // printf("tage_sc_medium: %.2lf%%\n",     100.0*(f64)tage_sc_medium.nflushes  / (f64)hist.ncond);
-    // printf("tage_sc_high:   %.2lf%%\n",     100.0*(f64)tage_sc_high.nflushes    / (f64)hist.ncond);
-    // printf("bb_tage:        %.2lf%%\n",     100.0*(f64)bb_tage.nflushes         / (f64)hist.ncond);
-    // printf("ahead_bb_tage:  %.2lf%%\n",     100.0*(f64)ahead_bb_tage.nflushes   / (f64)hist.ncond);
+    // printf("always_take:    %.2lf%%\n",     100.0*(f64)always_take_nflushes     / (f64)ncond);
+    // printf("always_ntake:   %.2lf%%\n",     100.0*(f64)always_ntake_nflushes    / (f64)ncond);
+    // printf("bimodal:        %.2lf%%\n",     100.0*(f64)bimodal.nflushes         / (f64)ncond);
+    // printf("gshare_classic: %.2lf%%\n",     100.0*(f64)gshare_classic.nflushes  / (f64)ncond);
+    // printf("gshare_fold:    %.2lf%%\n",     100.0*(f64)gshare_fold.nflushes     / (f64)ncond);
+    // printf("tage_pure:      %.2lf%%\n",     100.0*(f64)tage_pure.nflushes       / (f64)ncond);
+    // printf("tage_sc_low:    %.2lf%%\n",     100.0*(f64)tage_sc_low.nflushes     / (f64)ncond);
+    // printf("tage_sc_medium: %.2lf%%\n",     100.0*(f64)tage_sc_medium.nflushes  / (f64)ncond);
+    // printf("tage_sc_high:   %.2lf%%\n",     100.0*(f64)tage_sc_high.nflushes    / (f64)ncond);
+    // printf("bb_tage:        %.2lf%%\n",     100.0*(f64)bb_tage.nflushes         / (f64)ncond);
+    // printf("ahead_bb_tage:  %.2lf%%\n",     100.0*(f64)ahead_bb_tage.nflushes   / (f64)ncond);
 
 }
