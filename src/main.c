@@ -1560,6 +1560,11 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     return tage;
 }
 
+// @Consider: for (ahead_)bb_tage, use valid bits on base predictor; if base entry is invalid, predict exit at the
+// first backwards branch in the sub-block (heuristic for loop edge), else fallthrough. When measured, this closed most of 
+// bb_tage's mispred gap to pure_tage. The gap mainly exists because an untrained base entry means "taken"
+// in tage_pure but effectively "fallthrough" in bb_tage (SC_WT with woff = 0, where there is usually no branch).
+// The same base-fallback heuristic does not help tage_pure (I have not thought about why).
 void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
     // @Todo: worthwhile optimizations (slop)
