@@ -1912,9 +1912,12 @@ UPDATE_HISTORY:;
 
 struct ahead_queue_el {
     // struct bb_tage_entry lookup[MAX_NCOMPONENTS][1<<LOG2_MAX_NFULL_CODES];
-    struct bb_tage_entry *lookup; // lookup[ncomponents][nfull_codes];
-    u64     *idx; // idx[ncomponents];
-    tag_t   *tag; // tag[ncomponents];
+    struct bb_tage_entry *base_lookup;  // base_lookup[nbase_codes];
+    struct bb_tage_entry *tc_lookup;    // tc_lookup[ntagged_components][ntc_codes];
+    u64     *idx;                       // idx[ncomponents];
+    tag_t   *tag;                       // tag[ntagged_components];
+                                        // @Warning: tc_lookup and tag are -1 biased to allow indexing by ci instead of (ci-1);
+                                        // tc_lookup[0], tag[0] are invalid accesses
 
     // answer key
     struct basic_block real_sb;
@@ -1954,8 +1957,9 @@ struct ahead_bb_tage {
     // u64 lookup_ncycles; // not really used except in setup
 
     // states
-    struct tage_table_md *table_mds;// @Note: index 0 is base (ignored)
-    struct bb_tage_entry *entries;  // @Note: base entries ignore their tags (base is the only untagged component) and ctr (use 2-bit sc instead)
+    struct tage_table_md *table_mds;    // @Note: index 0 is base (ignored)
+    struct bb_tage_entry *base_entries; // base_entries[nbase_codes], @Note: base entries ignore their tags (base is the only untagged component) and ctr (use 2-bit sc instead)
+    struct bb_tage_entry *tc_entries;   // tc_entries[ntagged_components][ntc_codes] @Warning: -1 biased
 
     i8  use_alt_on_na;  // 4-bit signed counter: >= 0 means use altpred on newly allocated entries
     u64 u_tick;         // conditional branches seen, for the u reset
@@ -1966,8 +1970,8 @@ struct ahead_bb_tage {
     struct sc sc;
 
     // scratch
-    u64     *_idx;
-    tag_t   *_tag;
+    u64     *_idx;  // _idx[ncomponents]
+    tag_t   *_tag;  // _tag[ncomponents]
     struct bb_tage_entry **_lookup_ti_entries;
     struct bb_tage_entry **_update_ti_entries;
 
@@ -2014,12 +2018,16 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     const struct sub_block_shape *sb_shape = &cfg->sb_shape;
     tage.sb_shape = cfg->sb_shape;
     const u64 nsb_codes = sb_shape->nbranch_slots + 1;
-    u64 nfull_codes = 1;
-    for (u64 left = max_ahead_ncycles; left--;)
-        nfull_codes *= nsb_codes;
+    u64 nbase_codes = 1;
+    for (u64 left = cfg->base_ahead_ncycles; left--;)
+        nbase_codes *= nsb_codes;
+
+    u64 ntc_codes = 1;
+    for (u64 left = cfg->tc_ahead_ncycles; left--;)
+        ntc_codes *= nsb_codes;
 
     {
-        struct ahead_queue *q = &tage.q;
+        struct ahead_queue *q       = &tage.q;
         const u64 queue_depth       = rup_pow2(max_ahead_ncycles+1);
         const u64 log2_queue_depth  = __builtin_ctzll(queue_depth);
         q->depth = queue_depth;
@@ -2028,28 +2036,33 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
         q->tail = 0;
         q->els = arena_push_array(a, q->els, queue_depth);
 
-        struct bb_tage_entry *lookup_base = arena_push_array(a, lookup_base, queue_depth*ncomponents*nfull_codes);
+        struct bb_tage_entry *base_lookup_base  = arena_push_array(a, base_lookup_base, queue_depth*nbase_codes);
+        struct bb_tage_entry *tc_lookup_base    = arena_push_array(a, tc_lookup_base,   queue_depth*ntagged_components*ntc_codes);
         u64     *idx_base = arena_push_array(a, idx_base, queue_depth*ncomponents);
-        tag_t   *tag_base = arena_push_array(a, tag_base, queue_depth*ncomponents);
+        tag_t   *tag_base = arena_push_array(a, tag_base, queue_depth*ntagged_components);
         for (u64 i = 0; i < queue_depth; ++i) {
-            q->els[i].idx   = idx_base;
-            q->els[i].tag   = tag_base;
-            q->els[i].lookup= lookup_base;
-            lookup_base += ncomponents*nfull_codes;
-            idx_base    += ncomponents;
-            tag_base    += ncomponents;
+            q->els[i].base_lookup   = base_lookup_base;
+            q->els[i].tc_lookup     = tc_lookup_base- 1*ntc_codes;  // -1 bias
+            q->els[i].idx           = idx_base;
+            q->els[i].tag           = tag_base      - 1;            // -1 bias
+
+            base_lookup_base+= nbase_codes;
+            tc_lookup_base  += ntagged_components*ntc_codes;
+            idx_base        += ncomponents;
+            tag_base        += ntagged_components;
         }
     }
-
-    const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
-    const u64 ntotal_entries    = nentries_per_c * ncomponents;
-    tage.entries = arena_push_array(a, tage.entries, ntotal_entries);
+    const u64 nbase_entries     = (1ull << idx_nbits) * nbase_codes;
+    const u64 nentries_per_tc   = (1ull << idx_nbits) * ntc_codes;
+    const u64 ntc_entries       = ntagged_components*nentries_per_tc;
+    tage.base_entries   = arena_push_array(a, tage.base_entries, nbase_entries + ntc_entries);
+    tage.tc_entries     = (tage.base_entries + nbase_entries) - nentries_per_tc;    // -1 bias
     {
-        struct bb_tage_entry *e = tage.entries;
-        for (u64 nbase_slots = nentries_per_c; nbase_slots--; ++e)
+        struct bb_tage_entry *e = tage.base_entries;
+        for (u64 nbase_left = nbase_entries; nbase_left--; ++e)
             e->sc = SC_WT;
             // e->sc = SC_WN;
-        for (u64 ntc_slots = nentries_per_c*ntagged_components; ntc_slots--; ++e)
+        for (u64 ntc_left = ntc_entries; ntc_left--; ++e)
             e->ctr= SC3_WT;
     }
 
@@ -2071,7 +2084,7 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     tage.rng            = cfg->tage_cfg.rng_seed;
     tage.nflushes       = 0;
 
-    tage.sc = sc_init(a, cfg->tage_cfg.sc_setting, nentries_per_c);
+    // tage.sc = sc_init(a, cfg->tage_cfg.sc_setting, nentries_per_c);
 
     tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
@@ -2091,10 +2104,16 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         // e.g. if nbranch_slots = 3, codes = [0..3], where:
         //  - 0 ≤ i < 3 := exit (take) at branch slot i
         //  - i = 3     := fallthrough
+    const u64 base_ahead_ncycles= t->base_ahead_ncycles;
+    const u64 tc_ahead_ncycles  = t->tc_ahead_ncycles;
+    // const u64 sc_ahead_ncycles  = t->sc_ahead_ncycles;
     const u64 max_ahead_ncycles = t->max_ahead_ncycles;
-    u64 nfull_codes = 1;
-    for (u64 left = max_ahead_ncycles; left--;)
-        nfull_codes *= nsb_codes;
+    u64 nbase_codes = 1;
+    for (u64 left = base_ahead_ncycles; left--;)
+        nbase_codes *= nsb_codes;
+    u64 ntc_codes = 1;
+    for (u64 left = tc_ahead_ncycles; left--;)
+        ntc_codes *= nsb_codes;
 
     struct ahead_queue *q = &t->q;
     struct ahead_queue_el *pull = &q->els[q->head & mask_from_nbits(q->log2_depth)];
@@ -2119,7 +2138,8 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 
     const u64 ncomponents       = t->ntagged_components+1;
     const u64 idx_nbits         = t->idx_nbits;
-    const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
+    const u64 nbase_entries     = (1ull << idx_nbits) * nbase_codes;
+    const u64 nentries_per_tc   = (1ull << idx_nbits) * ntc_codes;
 
     // @Todo: this is a lot of crap being pushed into the ahead queue. Since this is a trace replay we already know
     // the outcomes of future sub-blocks, so we can compute the per-module future full code and push only the single
@@ -2141,12 +2161,12 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         );
 
         push_base->idx[0] = t->_idx[0];
-        memcpy(&push_base->lookup[0], &t->entries[t->_idx[0]*nfull_codes], nfull_codes*sizeof(*push_base->lookup));
+        memcpy(push_base->base_lookup, &t->base_entries[t->_idx[0]*nbase_codes], nbase_codes*sizeof(*push_base->base_lookup));
 
         for (u64 ci = 1; ci < ncomponents; ++ci) {
             push_tc->idx[ci] = t->_idx[ci];
             push_tc->tag[ci] = t->_tag[ci];
-            memcpy(&push_tc->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push_tc->idx[ci]*nfull_codes], nfull_codes*sizeof(*push_tc->lookup));
+            memcpy(&push_tc->tc_lookup[ci*ntc_codes], &t->tc_entries[ci*nentries_per_tc + push_tc->idx[ci]*ntc_codes], ntc_codes*sizeof(*push_tc->tc_lookup));
         }
 
         push_max->real_sb = *bb;
@@ -2159,11 +2179,22 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         goto UPDATE_HISTORY;
 
     // outcomes of the ahead_ncycles sub-blocks from pull up to (but excluding) the current one, oldest first
-    u64 full_code = 0;
-    for (u64 i = q->head; i < q->tail-1; ++i) {
-        const struct basic_block *sb = &q->els[i & mask_from_nbits(q->log2_depth)].real_sb;
-        const b8 exits = sb->nbranches && sb->b_infos[sb->nbranches-1].take; // jumps count as exits
-        full_code = full_code*nsb_codes + (exits ? sb->nbranches-1 : sb_shape->nbranch_slots);
+    // u64 full_code = 0;
+    // for (u64 i = q->head; i < q->tail-1; ++i) {
+    //     const struct basic_block *sb = &q->els[i & mask_from_nbits(q->log2_depth)].real_sb;
+    //     const b8 exits = sb->nbranches && sb->b_infos[sb->nbranches-1].take; // jumps count as exits
+    //     full_code = full_code*nsb_codes + (exits ? sb->nbranches-1 : sb_shape->nbranch_slots);
+    // }
+
+    u64 base_code   = 0;
+    u64 tc_code     = 0;
+    for (u64 i = 0; i < max_ahead_ncycles; ++i) {
+        const struct basic_block *sb = &q->els[(q->head + i) & mask_from_nbits(q->log2_depth)].real_sb;
+        const b8 exits  = sb->nbranches && sb->b_infos[sb->nbranches-1].take;
+        const u64 digit = exits ? sb->nbranches-1 : sb_shape->nbranch_slots;
+
+        if (i >= (max_ahead_ncycles - base_ahead_ncycles))  base_code   = base_code*nsb_codes   + digit;
+        if (i >= (max_ahead_ncycles - tc_ahead_ncycles))    tc_code     = tc_code*nsb_codes     + digit;
     }
     ++q->head;
 
@@ -2182,9 +2213,12 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
     const pc_t next_line_pcw= line_pcw + (1 << sb_shape->align_nbits);
     const pc_t real_end_pcw = take ? last_cond_branch->pcw : next_line_pcw;
 
-    for (u64 ci = 0; ci < ncomponents; ++ci) {
-        t->_lookup_ti_entries[ci] = &pull->lookup   [ci*nfull_codes     + full_code];
-        t->_update_ti_entries[ci] = &t->entries     [ci*nentries_per_c  + pull->idx[ci]*nfull_codes + full_code];
+    t->_lookup_ti_entries[0] = &pull->base_lookup[base_code];
+    t->_update_ti_entries[0] = &t->base_entries[pull->idx[0]*nbase_codes + base_code];
+
+    for (u64 ci = 1; ci < ncomponents; ++ci) {
+        t->_lookup_ti_entries[ci] = &pull->tc_lookup[ci*ntc_codes       + tc_code];
+        t->_update_ti_entries[ci] = &t->tc_entries  [ci*nentries_per_tc + pull->idx[ci]*ntc_codes + tc_code];
     }
 
     struct bb_tage_entry **lookup_ti_entries = t->_lookup_ti_entries;
@@ -2483,8 +2517,8 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
         if (++t->u_tick % t->u_reset_period == 0) {
             // alternatingly every period, clear MSB or clear LSB
             u8 keep = ((t->u_tick / t->u_reset_period) & 1) ? 0b01 : 0b10;
-            for (u64 e = 0; e < ncomponents*nentries_per_c; ++e)
-                t->entries[e].u &= keep;
+            for (u64 e = 0; e < (nbase_entries + t->ntagged_components*nentries_per_tc); ++e)
+                t->base_entries[e].u &= keep;
         }
     }
 
