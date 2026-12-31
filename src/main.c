@@ -987,8 +987,8 @@ struct sc {
     u64 FHIST;
 
     // Needs for computing the "histories" for IMLI and backward/forward histories
-    u64 LastBack;
-    u64 LastBackPC;
+    pc_t LastBack;
+    pc_t LastBackPC;
     u64 BBHIST;
 };
 
