@@ -1023,6 +1023,29 @@ struct tage {
     struct tage_entry **_ti_entries;
 };
 
+static struct sc sc_init(struct arena *a, u8 sc_setting, u64 nentries_per_table)
+{
+    struct sc sc = {0};
+
+    if (sc_setting >= SC_LOW) {
+        sc.update_threshold= 23;
+        sc.bias_pc      = arena_push_array(a, sc.bias_pc,       nentries_per_table);
+        sc.bias_pclmap  = arena_push_array(a, sc.bias_pclmap,   nentries_per_table);
+
+        if (sc_setting >= SC_MEDIUM) {
+            sc.ii_bias = arena_push_array(a, sc.ii_bias, nentries_per_table);
+
+            if (sc_setting >= SC_HIGH) {
+                sc.f_bias = arena_push_array(a, sc.f_bias, nentries_per_table);
+                sc.b_bias = arena_push_array(a, sc.b_bias, nentries_per_table);
+                sc.i_bias = arena_push_array(a, sc.i_bias, nentries_per_table);
+            }
+        }
+    }
+
+    return sc;
+}
+
 #define XORSHIFT64_INITIAL 0x9E3779B97F4A7C15ull
 static inline u64 xorshift64(u64 *s)
 {
@@ -1101,27 +1124,8 @@ struct tage tage_init(struct arena *a, const struct _tage_config *cfg)
     tage.ghr    = 0;
     tage.phr    = 0;
     tage.GH     = 0;
-    if (tage.sc_setting >= SC_LOW) {
-        struct sc *sc = &tage.sc;
-        memset(&tage.sc, 0, sizeof(tage.sc));
-
-        sc->update_threshold= 23;
-        sc->bias_pc     = arena_push_array(a, sc->bias_pc,      nentries_per_c);
-        sc->bias_pclmap = arena_push_array(a, sc->bias_pclmap,  nentries_per_c);
-
-        if (tage.sc_setting >= SC_MEDIUM) {
-            sc->ii_bias = arena_push_array(a, sc->ii_bias, nentries_per_c);
-
-            if (tage.sc_setting >= SC_HIGH) {
-                sc->f_bias = arena_push_array(a, sc->f_bias, nentries_per_c);
-                sc->b_bias = arena_push_array(a, sc->b_bias, nentries_per_c);
-                sc->i_bias = arena_push_array(a, sc->i_bias, nentries_per_c);
-
-            }
-
-        }
-
-    }
+    if (tage.sc_setting >= SC_LOW)
+    tage.sc     = sc_init(a, tage.sc_setting, nentries_per_c);
 
     tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
@@ -1496,7 +1500,7 @@ struct bb_tage {
     u64 rng;            // xorshift state for allocation choice
 
     u64 nflushes;
-    u64 ndecode_resteers;
+    // u64 ndecode_resteers;
 
     // scratch
     u64     *_idx;
@@ -1560,30 +1564,47 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     return tage;
 }
 
-// @Note: Approaching per-branch tage performance on (ahead_)bb_tage
-// @Consider:
-// Fix 1: for (ahead_)bb_tage, use valid bits on base predictor; if base entry is invalid, predict exit at the
-// first backwards branch in the sub-block (heuristic for loop edge), else fallthrough. When measured, this closed most of 
-// bb_tage's mispred gap to pure_tage. The gap mainly exists because an untrained base entry means "taken"
-// in tage_pure but effectively "fallthrough" in bb_tage (SC_WT with woff = 0, where there is usually no branch).
-// The same base-fallback heuristic does not help tage_pure (I have not thought about why).
-//
-// @Todo:
-// Fix 2: Far better fix. First some background...
-//      Let a sub-block store up to 4 branch slots.
-//      1. Our design: store the exit branch slot's "woff" in each bb_tage_entry.
-//      Lookup hash(entry_pcw, <history>) -> sb_idx in the bb_tage_entry array.
-//
-//      2. Seznec's design: store a thing:={vld, sc (or ctr for tagged component), tag} per branch slot.
-//      Lookup hash(entry_pcw, <history>, slot_ordinals:=[0, 1, 2, 3]) -> [slot0_idx, slot1_idx, slot2_idx, slot3_idx] in the
-//      thing array. The hash is structured such the top 2 bits of the slot_idxs rotate [0, 1, 2, 3], and so each slot_idx can
-//      be served by a different bank. (@Note you can also use woff instead of slot_ordinals; if you normalize it to 
-//      [0...nslots-1] so each slot is served by a different bank, it is functionally identical. You just need an identifier
-//      that distinguishes branches in the same sub-block by ascending position order.)
-//
-// If we change the base table to Seznec's design, it completely closes the mispred gap with pure_tage because, on initial
-// lookup, each branch slot's "sc" now predicts the default SC_WT. Changing our tagged tables to Seznec's design did not help meaningfully.
-// This change is deferred because it requires restructuring the base entries.
+/* @Design: basic-block TAGE table and lookup organization
+Each table (base component, tagged component, or sc voter) is logically an array of rows. In tagged tables, each row must
+store its own valid bit and tag.
+
+Let a sub-block store up to 4 branch slots.
+1. Our design: each row (: struct bb_tage_entry) corresponds to a sub-block, but stores the information of only ONE
+branch slot in the sub-block: the "woff" and prediction counter (sc for base, ctr for tagged) of the *most frequently taken exit branch*.
+    row = {[vld, tag *], sc/ctr, woff} <- table[hash(entry_pcw, [history *])]     * : only for tagged components
+
+@Note: Our design can be modified to store the two (or more) of the most frequently taken exits per sub-block. Then
+we can retain the prediction counter/usefulness strength of the 2nd most frequent exit (which Seznec's appears to have).
+
+2. Seznec's design: each row corresponds to one branch slot in the sub-block; it stores the slot's prediction counter.
+    for i in slot_ordinals:=[0, 1, 2, 3]:
+        row_i = {[vld, tag *], sc/ctr} <- table[hash(entry_pcw, i, [history*])]
+
+The hash is structured such the top 2 bits of the computed row indices rotate [0, 1, 2, 3], and so each row can be read
+from 4 different banks in parallel. Fallthrough if all slots predict not-take; else exit at lowest ordinal slot that predicts taken.
+(@Note: you can also use woff instead of slot ordinals. You just need an identifier that distinguishes
+branches in the same sub-block by ascending position order; just renumber this identifier to [0...nslots-1] to recover the
+same ordinals).
+
+3. Combo: each row corresponds to a sub-block and stores the prediction counters of ALL branch slots in the sub-block
+(ordered by slot ordinal).
+    row = {[tag *], [{vld0, sc/ctr0}, ... {vld3, sc/ct3}]} <- table[hash(entry_pcw, [history*])]
+
+@Design: approaching per-branch tage performance on (ahead_)bb_tage:
+Our design 1. suffers a mispred performance gap with per-branch TAGE due to different default base table prediction behavior.
+For whatever reason, on our course workloads, it is empirically advantageous to default-predict taken on branches you
+encounter for the first time. A first-indexed base entry gives taken in tage but mostly fallthrough in bb_tage
+(SC_WT with woff = 0, where there is usually no branch).
+
+We can close the default behavior gap either by (@Todo):
+a) switching the base table to design 2. or 3., which gives each slot in the sub-block an opportunity to default-predict "SC_WT"
+(@Note: changing tagged tables to 2. or 3. did not meaningfully affect performance.)
+b) staying with design 1., but introduce a valid bit per base. (The problem in 1. is base doesn't know if a branch
+is encountered for the first time; adding a valid bit fixes this.) If base entry is invalid, predict the first conditional
+branch as taken. ahead_bb_tage still lags because training is split across the full_code rows
+
+Both fixes are deferred because they only promise cold miss reductions.
+*/
 void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
     // @Todo: worthwhile optimizations (slop)
@@ -1941,7 +1962,8 @@ struct ahead_bb_tage {
     u64 rng;            // xorshift state for allocation choice
 
     u64 nflushes;
-    u64 ndecode_resteers;
+    // u64 ndecode_resteers;
+    struct sc sc;
 
     // scratch
     u64     *_idx;
@@ -2049,6 +2071,8 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     tage.rng            = cfg->tage_cfg.rng_seed;
     tage.nflushes       = 0;
 
+    tage.sc = sc_init(a, cfg->tage_cfg.sc_setting, nentries_per_c);
+
     tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
     tage._lookup_ti_entries = arena_push_array(a, tage._lookup_ti_entries, ncomponents);
@@ -2097,9 +2121,16 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
     const u64 idx_nbits         = t->idx_nbits;
     const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
 
+    // @Todo: this is a lot of crap being pushed into the ahead queue. Since this is a trace replay we already know
+    // the outcomes of future sub-blocks, so we can compute the per-module future full code and push only the single
+    // to-be-selected window element. (note that this is a simulator-only performance trick; real HW needs to retain the full
+    // window and progressively narrow with every cycle's predicted outcome <if you want to restore on mispredict without
+    // cycle penalty you can only narrow by real outcome, which is strictly less restrictive than predicted>)
     {
+        // struct ahead_queue_el *push_0   = &q->els[(q->tail - max_ahead_ncycles) & mask_from_nbits(q->log2_depth)]; // crap which can be read combinationally (e.g. bias_gen, or <usually> base table)
         struct ahead_queue_el *push_base= &q->els[(q->tail - (max_ahead_ncycles - t->base_ahead_ncycles))   & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_tc  = &q->els[(q->tail - (max_ahead_ncycles - t->tc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
+        // struct ahead_queue_el *push_sc  = &q->els[(q->tail - (max_ahead_ncycles - t->sc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_max = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
 
         tage_compute_idxs_and_tags(
