@@ -1920,6 +1920,8 @@ struct ahead_bb_tage {
     u64 ndecode_resteers;
 
     // scratch
+    u64     *_idx;
+    tag_t   *_tag;
     struct bb_tage_entry **_lookup_ti_entries;
     struct bb_tage_entry **_update_ti_entries;
 
@@ -1958,7 +1960,10 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     //     // ahead_ncycles = 1 := predict the next block (1 block outcome, current, unknown)
     //     // ahead_ncycles = n := predict n blocks into the future (n block outcomes unknown)
     const u64 max_ahead_ncycles = max(cfg->base_ahead_ncycles, max(cfg->tc_ahead_ncycles, cfg->sc_ahead_ncycles));
-    tage.max_ahead_ncycles = max_ahead_ncycles;
+    tage.base_ahead_ncycles = cfg->base_ahead_ncycles;
+    tage.tc_ahead_ncycles   = cfg->tc_ahead_ncycles;
+    tage.sc_ahead_ncycles   = cfg->sc_ahead_ncycles;
+    tage.max_ahead_ncycles  = max_ahead_ncycles;
 
     const struct sub_block_shape *sb_shape = &cfg->sb_shape;
     tage.sb_shape = cfg->sb_shape;
@@ -2020,6 +2025,8 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     tage.rng            = cfg->tage_cfg.rng_seed;
     tage.nflushes       = 0;
 
+    tage._idx = arena_push_array(a, tage._idx, ncomponents);
+    tage._tag = arena_push_array(a, tage._tag, ncomponents);
     tage._lookup_ti_entries = arena_push_array(a, tage._lookup_ti_entries, ncomponents);
     tage._update_ti_entries = arena_push_array(a, tage._update_ti_entries, ncomponents);
     return tage;
@@ -2043,7 +2050,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
 
     struct ahead_queue *q = &t->q;
     struct ahead_queue_el *pull = &q->els[q->head & mask_from_nbits(q->log2_depth)];
-    struct ahead_queue_el *push = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
 
     // @Todo: worthwhile optimizations (slop)
     // - add loop predictor
@@ -2067,17 +2073,30 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block *bb)
     const u64 idx_nbits         = t->idx_nbits;
     const u64 nentries_per_c    = (1ull << idx_nbits) * nfull_codes;
 
-    // index and tag for every tagged table
-    tage_compute_idxs_and_tags(
-        // in
-        entry_pcw, phr, t->path_nbits, t->idx_nbits, ncomponents, t->table_mds,
-        // out
-        push->idx, push->tag
-    );
-    for (u64 ci = 0; ci < ncomponents; ++ci)
-        memcpy(&push->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push->idx[ci]*nfull_codes], nfull_codes*sizeof(*push->lookup));
-    push->real_sb = *bb;
-    ++q->tail;
+    {
+        struct ahead_queue_el *push_base= &q->els[(q->tail - (max_ahead_ncycles - t->base_ahead_ncycles))   & mask_from_nbits(q->log2_depth)];
+        struct ahead_queue_el *push_tc  = &q->els[(q->tail - (max_ahead_ncycles - t->tc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
+        struct ahead_queue_el *push_max = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
+
+        tage_compute_idxs_and_tags(
+            // in
+            entry_pcw, phr, t->path_nbits, t->idx_nbits, ncomponents, t->table_mds,
+            // out
+            t->_idx, t->_tag
+        );
+
+        push_base->idx[0] = t->_idx[0];
+        memcpy(&push_base->lookup[0], &t->entries[t->_idx[0]*nfull_codes], nfull_codes*sizeof(*push_base->lookup));
+
+        for (u64 ci = 1; ci < ncomponents; ++ci) {
+            push_tc->idx[ci] = t->_idx[ci];
+            push_tc->tag[ci] = t->_tag[ci];
+            memcpy(&push_tc->lookup[ci*nfull_codes], &t->entries[ci*nentries_per_c + push_tc->idx[ci]*nfull_codes], nfull_codes*sizeof(*push_tc->lookup));
+        }
+
+        push_max->real_sb = *bb;
+        ++q->tail;
+    }
 
     const u64 used = q->tail - q->head;
     __Assert(used <= (max_ahead_ncycles+1));
@@ -2878,7 +2897,8 @@ int main(int argc, char **argv)
             const struct _ahead_bb_tage_config ahead_cfg = {
                 .tage_cfg           = cfg,
                 .sb_shape           = sb_64B3S,
-                .base_ahead_ncycles = 2,
+                // .base_ahead_ncycles = 2,
+                .base_ahead_ncycles = 0,
                 .tc_ahead_ncycles   = 2,
                 .sc_ahead_ncycles   = 2
             };
