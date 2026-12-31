@@ -1560,11 +1560,30 @@ struct bb_tage bb_tage_init(struct arena *a, const struct _tage_config *cfg)
     return tage;
 }
 
-// @Consider: for (ahead_)bb_tage, use valid bits on base predictor; if base entry is invalid, predict exit at the
+// @Note: Approaching per-branch tage performance on (ahead_)bb_tage
+// @Consider:
+// Fix 1: for (ahead_)bb_tage, use valid bits on base predictor; if base entry is invalid, predict exit at the
 // first backwards branch in the sub-block (heuristic for loop edge), else fallthrough. When measured, this closed most of 
 // bb_tage's mispred gap to pure_tage. The gap mainly exists because an untrained base entry means "taken"
 // in tage_pure but effectively "fallthrough" in bb_tage (SC_WT with woff = 0, where there is usually no branch).
 // The same base-fallback heuristic does not help tage_pure (I have not thought about why).
+//
+// @Todo:
+// Fix 2: Far better fix. First some background...
+//      Let a sub-block store up to 4 branch slots.
+//      1. Our design: store the exit branch slot's "woff" in each bb_tage_entry.
+//      Lookup hash(entry_pcw, <history>) -> sb_idx in the bb_tage_entry array.
+//
+//      2. Seznec's design: store a thing:={vld, sc (or ctr for tagged component), tag} per branch slot.
+//      Lookup hash(entry_pcw, <history>, slot_ordinals:=[0, 1, 2, 3]) -> [slot0_idx, slot1_idx, slot2_idx, slot3_idx] in the
+//      thing array. The hash is structured such the top 2 bits of the slot_idxs rotate [0, 1, 2, 3], and so each slot_idx can
+//      be served by a different bank. (@Note you can also use woff instead of slot_ordinals; if you normalize it to 
+//      [0...nslots-1] so each slot is served by a different bank, it is functionally identical. You just need an identifier
+//      that distinguishes branches in the same sub-block by ascending position order.)
+//
+// If we change the base table to Seznec's design, it completely closes the mispred gap with pure_tage because, on initial
+// lookup, each branch slot's "sc" now predicts the default SC_WT. Changing our tagged tables to Seznec's design did not help meaningfully.
+// This change is deferred because it requires restructuring the base entries.
 void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
     // @Todo: worthwhile optimizations (slop)
