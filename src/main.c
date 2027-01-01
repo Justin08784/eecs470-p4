@@ -1600,8 +1600,10 @@ Let a sub-block store up to 4 branch slots.
 branch slot in the sub-block: the "woff" and prediction counter (sc for base, ctr for tagged) of the *most frequently taken exit branch*.
     row = {[vld, tag *], sc/ctr, woff} <- table[hash(entry_pcw, [history *])]     * : only for tagged components
 
-@Note: Our design can be modified to store the two (or more) of the most frequently taken exits per sub-block. Then
+@Note:
+- Our design can be modified to store the two (or more) of the most frequently taken exits per sub-block. Then
 we can retain the prediction counter/usefulness strength of the 2nd most frequent exit (which Seznec's appears to have).
+- we can also store the exit's slot ordinal instead of woff (fewer bits for misidentification tradeoff)
 
 2. Seznec's design: each row corresponds to one branch slot in the sub-block; it stores the slot's prediction counter.
     for i in slot_ordinals:=[0, 1, 2, 3]:
@@ -1609,9 +1611,8 @@ we can retain the prediction counter/usefulness strength of the 2nd most frequen
 
 The hash is structured such the top 2 bits of the computed row indices rotate [0, 1, 2, 3], and so each row can be read
 from 4 different banks in parallel. Fallthrough if all slots predict not-take; else exit at lowest ordinal slot that predicts taken.
-(@Note: you can also use woff instead of slot ordinals. You just need an identifier that distinguishes
-branches in the same sub-block by ascending position order; just renumber this identifier to [0...nslots-1] to recover the
-same ordinals).
+(@Note: you can also use woff instead of slot ordinals. You just need an identifier that distinguishes branches in the same sub-block
+by ascending position order; just renumber this identifier to [0...nslots-1] to recover the same ordinals).
 
 3. Combo: each row corresponds to a sub-block and stores the prediction counters of ALL branch slots in the sub-block
 (ordered by slot ordinal).
@@ -1974,8 +1975,8 @@ struct sc_slot_scratch {
     // b8  sc_low_sum_pred;
     b8  sc_all_sum_pred;
 
-    b8 hcpred_pred  : 1;
-    b8 provider_pred: 1;
+    u8 hcpred_pred  : 1;
+    u8 provider_pred: 1;
     u64 bias_lmap_idx;
 
     u64 bias_pclmap_idx;
@@ -2704,7 +2705,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
             if (t->sc_setting == SC_NONE) {
                 provider_e->u = scn_next(provider_e->u, 2, provider_right);
             } else {
-                if (provider_pred == take || sc_all_right) {
+                if (provider_right || sc_all_right) {
                     provider_e->u = scn_next(provider_e->u, 2, provider_right);
                 }
             }
@@ -3221,19 +3222,25 @@ int main(int argc, char **argv)
     u64 tage_sc_medium_nflushes [NRNG_SEEDS];
     u64 tage_sc_high_nflushes   [NRNG_SEEDS];
     u64 bb_tage_nflushes        [NRNG_SEEDS];
-    u64 ahead_bb_tage_nflushes  [NRNG_SEEDS];
+    u64 ahead_bb_tage_pure_nflushes     [NRNG_SEEDS];
+    u64 ahead_bb_tage_sc_low_nflushes   [NRNG_SEEDS];
+    u64 ahead_bb_tage_sc_medium_nflushes[NRNG_SEEDS];
+    u64 ahead_bb_tage_sc_high_nflushes  [NRNG_SEEDS];
     {
         struct arena *backing_rng_predictors = arena_alloc(64*GB, 1*MB);
 
         for (u64 i = 0; i < NRNG_SEEDS; ++i) {
             const u64 rng_seed = inthash_mix(i+1);
 
-            struct tage tage_pure               = {0};
-            struct tage tage_sc_low             = {0};
-            struct tage tage_sc_medium          = {0};
-            struct tage tage_sc_high            = {0};
-            struct bb_tage bb_tage              = {0};
-            struct ahead_bb_tage ahead_bb_tage  = {0};
+            struct tage tage_pure       = {0};
+            struct tage tage_sc_low     = {0};
+            struct tage tage_sc_medium  = {0};
+            struct tage tage_sc_high    = {0};
+            struct bb_tage bb_tage  = {0};
+            struct ahead_bb_tage ahead_bb_tage_pure     = {0};
+            struct ahead_bb_tage ahead_bb_tage_sc_low   = {0};
+            struct ahead_bb_tage ahead_bb_tage_sc_medium= {0};
+            struct ahead_bb_tage ahead_bb_tage_sc_high  = {0};
 
             // u64 tc_Ls[] = {2, 4, 8, 16};
             // u64 tc_Ls[] = {4, 8, 16, 32};
@@ -3253,7 +3260,7 @@ int main(int argc, char **argv)
             cfg.sc_setting  = SC_HIGH;  tage_sc_high    = tage_init(backing_rng_predictors, &cfg);
 
             bb_tage = bb_tage_init(backing_rng_predictors, &cfg);
-            const struct _ahead_bb_tage_config ahead_cfg = {
+            struct _ahead_bb_tage_config ahead_cfg = {
                 .tage_cfg           = cfg,
                 .sb_shape           = sb_64B3S,
                 // .base_ahead_ncycles = 2,
@@ -3261,7 +3268,10 @@ int main(int argc, char **argv)
                 .tc_ahead_ncycles   = 2,
                 .sc_ahead_ncycles   = 2
             };
-            ahead_bb_tage = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
+            ahead_cfg.tage_cfg.sc_setting = SC_NONE;    ahead_bb_tage_pure      = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
+            ahead_cfg.tage_cfg.sc_setting = SC_LOW;     ahead_bb_tage_sc_low    = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
+            ahead_cfg.tage_cfg.sc_setting = SC_MEDIUM;  ahead_bb_tage_sc_medium = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
+            ahead_cfg.tage_cfg.sc_setting = SC_HIGH;    ahead_bb_tage_sc_high   = ahead_bb_tage_init(backing_rng_predictors, &ahead_cfg);
 
             for (u64 i = 0; i < branch_trace.nbranches; ++i) {
                 const struct branch_info *b_info = &branch_trace.b_infos[i];
@@ -3276,7 +3286,10 @@ int main(int argc, char **argv)
                 const struct basic_block *sub_bb = &sb_64B3S_trace.bbs[i];
 
                 bb_tage_update(&bb_tage, sub_bb, &sb_64B3S);
-                ahead_bb_tage_update(&ahead_bb_tage, &sb_64B3S_trace, i);
+                ahead_bb_tage_update(&ahead_bb_tage_pure,       &sb_64B3S_trace, i);
+                ahead_bb_tage_update(&ahead_bb_tage_sc_low,     &sb_64B3S_trace, i);
+                ahead_bb_tage_update(&ahead_bb_tage_sc_medium,  &sb_64B3S_trace, i);
+                ahead_bb_tage_update(&ahead_bb_tage_sc_high,    &sb_64B3S_trace, i);
             }
 
             tage_pure_nflushes      [i] = tage_pure.nflushes;
@@ -3284,7 +3297,10 @@ int main(int argc, char **argv)
             tage_sc_medium_nflushes [i] = tage_sc_medium.nflushes;
             tage_sc_high_nflushes   [i] = tage_sc_high.nflushes;
             bb_tage_nflushes        [i] = bb_tage.nflushes;
-            ahead_bb_tage_nflushes  [i] = ahead_bb_tage.nflushes;
+            ahead_bb_tage_pure_nflushes     [i] = ahead_bb_tage_pure.nflushes;
+            ahead_bb_tage_sc_low_nflushes   [i] = ahead_bb_tage_sc_low.nflushes;
+            ahead_bb_tage_sc_medium_nflushes[i] = ahead_bb_tage_sc_medium.nflushes;
+            ahead_bb_tage_sc_high_nflushes  [i] = ahead_bb_tage_sc_high.nflushes;
 
             arena_clear(backing_rng_predictors);
         }
@@ -3336,7 +3352,7 @@ int main(int argc, char **argv)
     printf("    warm_good_rate:%.2lf%% \"\n", 100.0 * ((f64)btb_ngood / ((f64)branch_trace.nbranches - ncold_target_misses)));
     printf("\n");
 
-    #define print_stats(name, x) printf("%-15s %5llu\n", #name ":", (u64)(x))
+    #define print_stats(name, x) printf("%-32s %5llu\n", #name ":", (u64)(x))
     print_stats(always_take,    always_take_nflushes);
     print_stats(always_ntake,   always_ntake_nflushes);
     print_stats(bimodal,        bimodal.nflushes);
@@ -3347,14 +3363,17 @@ int main(int argc, char **argv)
     #define print_stats(name, n)    \
     do {                            \
         const struct stats s_ = stats_from_u64s(name##_nflushes, (n));  \
-        printf("%-15s %7.1f ± %.1f (sem, n=%llu)\n", #name ":", s_.mean, s_.sem, (u64)(n)); \
+        printf("%-32s %7.1f ± %.1f (sem, n=%llu)\n", #name ":", s_.mean, s_.sem, (u64)(n)); \
     } while (0)
     print_stats(tage_pure,      NRNG_SEEDS);
     print_stats(tage_sc_low,    NRNG_SEEDS);
     print_stats(tage_sc_medium, NRNG_SEEDS);
     print_stats(tage_sc_high,   NRNG_SEEDS);
     print_stats(bb_tage,        NRNG_SEEDS);
-    print_stats(ahead_bb_tage,  NRNG_SEEDS);
+    print_stats(ahead_bb_tage_pure,     NRNG_SEEDS);
+    print_stats(ahead_bb_tage_sc_low,   NRNG_SEEDS);
+    print_stats(ahead_bb_tage_sc_medium,NRNG_SEEDS);
+    print_stats(ahead_bb_tage_sc_high,  NRNG_SEEDS);
     #undef print_stats
 
     // printf("\n");
