@@ -1207,21 +1207,39 @@ void tage_update(struct tage *t, const struct branch_info *b_info)
     b8 pred = (is_provider_na && alt_over_na) ? hcpred_pred : provider_pred;
     // b8 pred = alt_over_na ? hcpred_pred : provider_pred; // is_provider_na is dropped for reasons (just following Seznec 2024 Cookbook predictor.h)
 
-    const u64 BHIST             = sc->BrIMLI == 0 ? sc->BBHIST : ((sc->BBHIST & 15) + (sc->BrIMLI << 6)) ^ (sc->BrIMLI >> 4);
-    const u64 F_TaIMLI          = (sc->TaIMLI == 0 || sc->TaIMLI == sc->BrIMLI) ? t->GH : sc->TaIMLI;
-    const u64 F_BrIMLI          = sc->BrIMLI == 0 ? t->phr : sc->BrIMLI;
+    // const u64 BHIST     = sc->BrIMLI == 0   ? sc->BBHIST: ((sc->BBHIST & 15) + (sc->BrIMLI << 6)) ^ (sc->BrIMLI >> 4);
+    const u64 BHIST     = sc->BrIMLI == 0   ? sc->BBHIST: ((sc->BBHIST & mask_from_nbits(4)) + (sc->BrIMLI << (idx_nbits - 4))) ^ (sc->BrIMLI >> 4);
+        // @Note: in the original BHIST formula (see commented), BrIMLI << 6 works iff LOGBIAS=10 (equiv. of idx_nbits for SC tables)
+        // We fixed it so it works for any idx_nbits.
+    const u64 F_BrIMLI  = sc->BrIMLI == 0   ? t->phr    : sc->BrIMLI;
+    const u64 F_TaIMLI  = (sc->TaIMLI == 0 || sc->TaIMLI == sc->BrIMLI) ? t->GH : sc->TaIMLI;
 
+    // @Note: common patterns
+    // Given n <= idx_nbits <= width(pcw). Since pcw is later down masked to idx_nbits (& mask_from_nbits(idx_nbits)),
+    // let the bit positions [idx_nbits-1:0] be the "window".
     const u64 bias_lmap_idx     = provider_pred | (hcpred_pred << 1);  // 0..3
-    const u64 bias_pc_idx       = (pcw ^ (pcw >> (idx_nbits - 5))) & mask_from_nbits(idx_nbits);
-    const u64 bias_pclmap_idx   = bias_pc_idx ^ (bias_lmap_idx << (idx_nbits - 2));
-        // pclmap[nlmaps][1 << (idx_nbits - log2_nlmaps)]
-        // (idx_nbits - 2) because lmap_idx is 2 bits wide
+    const u64 bias_pc_idx       = (pcw          ^ (pcw >> (idx_nbits - 5)))                 & mask_from_nbits(idx_nbits);
+        // Pattern 1: pcw ^ (pcw >> (idx_nbits - n)) := pcw[idx_nbits-1:0] ^ pcw[idx_nbits-n +: idx_nbits]
+        // i.e. fold the top n bits in the pcw window into pcw's bottom n bit positions; fold in corresponding bits above
+        // window into remaining bits in the window
+        // @Note: only in-window bits shown
 
-    const u64 bias_BrIMLI_idx   = (((pcw        ^ F_BrIMLI  ^ (pcw >> (idx_nbits - 6))))) & mask_from_nbits(idx_nbits); relies_on(idx_nbits_ge6(idx_nbits));
-    const u64 bias_FHIST_idx    = (((pcw        ^ sc->FHIST ^ (pcw >> (idx_nbits - 3))))) & mask_from_nbits(idx_nbits);
-    const u64 bias_BHIST_idx    = (((pcw        ^ BHIST     ^ (pcw >> (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
-    const u64 bias_TaIMLI_idx   = ((((pcw >> 4) ^ F_TaIMLI  ^ (pcw << (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
-        // @Todo: need to identify (and document) the magic numbers here. TaIMLI's >> 4 appears to be region_nbits
+    const u64 bias_pclmap_bank  = (bias_pc_idx >> (idx_nbits - 2)) ^ bias_lmap_idx;
+    // const u64 bias_pclmap_idx   = bias_pc_idx & mask_from_nbits(idx_nbits - 2);
+    const u64 bias_pclmap_idx   = bias_pc_idx ^ (bias_lmap_idx << (idx_nbits - 2));
+        // Pattern 2: pclmap_idx := {pc_idx[idx_nbits-1 -: 2] ^ lmap_idx[1:0], pc_idx[idx_nbits-3:0]} -> out,
+        // 2-bit lmap_idx is folded into the top 2 bits of the pc_idx window. out = {bank:2, inbank_idx:idx_nbits-2}
+        // Logically, you can think of the 2^idx_nbits entries of pclmap being divided into 4 2^(idx_nbits-2) banks.
+        // The top 2 bits select the bank, the remaining bits index inside the bank.
+
+    const u64 bias_FHIST_idx    = (((pcw        ^ (pcw >> (idx_nbits - 3))  ^ sc->FHIST)))  & mask_from_nbits(idx_nbits);
+    const u64 bias_BHIST_idx    = (((pcw        ^ (pcw >> (idx_nbits - 4))  ^ BHIST)))      & mask_from_nbits(idx_nbits);
+    const u64 bias_BrIMLI_idx   = (((pcw        ^ (pcw >> (idx_nbits - 6))  ^ F_BrIMLI)))   & mask_from_nbits(idx_nbits); relies_on(idx_nbits_ge6(idx_nbits));
+    const u64 bias_TaIMLI_idx   = ((((pcw >> 4) ^ (pcw << (idx_nbits - 4))  ^ F_TaIMLI)))   & mask_from_nbits(idx_nbits);
+        // Pattern 3: (pcw >> n) ^ (pcw << (idx_nbits - n)) := {pcw[n-1:0] ^ pcw[idx_nbits +: n], pcw[idx_nbits-1:n]}
+        // a) iff idx_nbits == width(pcw), this is an n-bit rotate (shift out top)
+        // b) otherwise it's 1) folding the bottom n bits of pcw into the top n bit positions of the window and 2)
+        // folding the n bits right above the window into the top n bits of the window
 
     i64 sc_sum          = 0;
     b8 sc_low_sum_pred  = 0;
