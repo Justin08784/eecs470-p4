@@ -2386,7 +2386,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         struct ahead_queue_el *push_base= &q->els[(q->tail - (max_ahead_ncycles - t->base_ahead_ncycles))   & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_tc  = &q->els[(q->tail - (max_ahead_ncycles - t->tc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_sc  = &q->els[(q->tail - (max_ahead_ncycles - t->sc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
-        struct ahead_queue_el *push_max = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
 
         tage_compute_idxs_and_tags(
             // in
@@ -3346,8 +3345,8 @@ int main(int argc, char **argv)
     }
 
     // >>>> 2b): non-deterministic predictors
-    #define NRNG_SEEDS 4
-    // #define NRNG_SEEDS 64
+    // #define NRNG_SEEDS 4
+    #define NRNG_SEEDS 64
     u64 tage_pure_nflushes      [NRNG_SEEDS];
     u64 tage_sc_low_nflushes    [NRNG_SEEDS];
     u64 tage_sc_medium_nflushes [NRNG_SEEDS];
