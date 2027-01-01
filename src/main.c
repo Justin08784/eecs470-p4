@@ -1944,8 +1944,8 @@ struct ahead_sc_slot {
 
     // low only
     // i8 bias_gen;
-    i8 bias_lm[2];
-    i8 bias_ap[2];
+    // i8 bias_lm[2];
+    // i8 bias_ap[2];
 
     // all
     i8 bias_lmap[4];
@@ -2250,7 +2250,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
             if ((i - bb_idx) < sc_ahead_ncycles)    sc_code     = sc_code*nsb_codes     + digit;
         }
 
-        // struct ahead_queue_el *push_0   = &q->els[(q->tail - max_ahead_ncycles)                             & mask_from_nbits(q->log2_depth)]; // crap which can be read combinationally (e.g. bias_gen, or <usually> base table)
         struct ahead_queue_el *push_base= &q->els[(q->tail - (max_ahead_ncycles - t->base_ahead_ncycles))   & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_tc  = &q->els[(q->tail - (max_ahead_ncycles - t->tc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_sc  = &q->els[(q->tail - (max_ahead_ncycles - t->sc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
@@ -2424,7 +2423,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         }
         // @Todo:
         // - prediction abstraction from "Tage refactor optimization opportunities"
-        // - push_0 should not exist (nor push to queue); just read straight from current state
 
         if (t->sc_setting >= SC_LOW) {
             // TAGE's opinion on a slot: not-taken before its exit, taken at its exit, none (conf 0) after its exit.
@@ -2495,6 +2493,8 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         t->nflushes += !pred_right;
 
         if (pred_end_pcw < real_end_pcw) {
+            // @Fixme: copied straight from bb_tage. The fallback guesses should be overriden by SC when applicable.
+
             // exit_unknown_continue flush:
             // @Note: TAGE predicted "exit at X", but X resolved not-taken and this bb has at least one more conditional branch.
             // The CPU resumes fetch at X+1 but does not yet know–– even with a perfect BTB, which only gives positions––
