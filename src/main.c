@@ -971,7 +971,7 @@ struct sc {
     // all
     i8 bias_lmap[4];
     i8 *bias_pc;
-    i8 *bias_pclmap;
+    i8 *bias_pclmap;    // [4][1<<(sc_idx_nbits-2)]
 
     // medium or higher
     i8 *ii_bias;
