@@ -1224,13 +1224,15 @@ void tage_update(struct tage *t, const struct branch_info *b_info)
         // window into remaining bits in the window
         // @Note: only in-window bits shown
 
-    const u64 bias_pclmap_bank  = (bias_pc_idx >> (idx_nbits - 2)) ^ bias_lmap_idx;
-    // const u64 bias_pclmap_idx   = bias_pc_idx & mask_from_nbits(idx_nbits - 2);
-    const u64 bias_pclmap_idx   = bias_pc_idx ^ (bias_lmap_idx << (idx_nbits - 2));
-        // Pattern 2: pclmap_idx := {pc_idx[idx_nbits-1 -: 2] ^ lmap_idx[1:0], pc_idx[idx_nbits-3:0]} -> out,
+    // const u64 bias_pclmap_bank      = (bias_pc_idx >> (idx_nbits - 2)) ^ bias_lmap_idx;
+    // const u64 bias_pclmap_inbank_idx= bias_pc_idx & mask_from_nbits(idx_nbits - 2);
+    const u64 bias_pclmap_idx       = bias_pc_idx ^ (bias_lmap_idx << (idx_nbits - 2));
+        // Pattern 2: pclmap_idx := {pc_idx[idx_nbits-1 -: 2] ^ lmap_idx[1:0], pc_idx[idx_nbits-3:0]}
         // 2-bit lmap_idx is folded into the top 2 bits of the pc_idx window. out = {bank:2, inbank_idx:idx_nbits-2}
         // Logically, you can think of the 2^idx_nbits entries of pclmap being divided into 4 2^(idx_nbits-2) banks.
-        // The top 2 bits select the bank, the remaining bits index inside the bank.
+        // The top 2 bits select the bank, the remaining bits index inside the bank. (@Note: this is the same trick
+        // Seznec uses when hashing slot ordinal into TAGE lookup; the 2-bit ordinal folds into the top 2 bits of the index
+        // to select one of 4 different banks)
 
     const u64 bias_FHIST_idx    = (((pcw        ^ (pcw >> (idx_nbits - 3))  ^ sc->FHIST)))  & mask_from_nbits(idx_nbits);
     const u64 bias_BHIST_idx    = (((pcw        ^ (pcw >> (idx_nbits - 4))  ^ BHIST)))      & mask_from_nbits(idx_nbits);
