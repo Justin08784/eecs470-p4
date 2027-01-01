@@ -1214,11 +1214,14 @@ void tage_update(struct tage *t, const struct branch_info *b_info)
     const u64 bias_lmap_idx     = provider_pred | (hcpred_pred << 1);  // 0..3
     const u64 bias_pc_idx       = (pcw ^ (pcw >> (idx_nbits - 5))) & mask_from_nbits(idx_nbits);
     const u64 bias_pclmap_idx   = bias_pc_idx ^ (bias_lmap_idx << (idx_nbits - 2));
+        // pclmap[nlmaps][1 << (idx_nbits - log2_nlmaps)]
+        // (idx_nbits - 2) because lmap_idx is 2 bits wide
 
     const u64 bias_BrIMLI_idx   = (((pcw        ^ F_BrIMLI  ^ (pcw >> (idx_nbits - 6))))) & mask_from_nbits(idx_nbits); relies_on(idx_nbits_ge6(idx_nbits));
     const u64 bias_FHIST_idx    = (((pcw        ^ sc->FHIST ^ (pcw >> (idx_nbits - 3))))) & mask_from_nbits(idx_nbits);
     const u64 bias_BHIST_idx    = (((pcw        ^ BHIST     ^ (pcw >> (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
     const u64 bias_TaIMLI_idx   = ((((pcw >> 4) ^ F_TaIMLI  ^ (pcw << (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
+        // @Todo: need to identify (and document) the magic numbers here. TaIMLI's >> 4 appears to be region_nbits
 
     i64 sc_sum          = 0;
     b8 sc_low_sum_pred  = 0;
@@ -1915,12 +1918,44 @@ UPDATE_HISTORY:;
     #undef USE_HCPRED
 }
 
+struct ahead_sc_slot {
+    u64 update_threshold;
+    i64 sc_sum;
+    i64 sc_low_sum_pred;
+    i64 sc_all_sum_pred;
+
+    // low only
+    i8 bias_gen;
+    i8 bias_lm[2];
+    i8 bias_ap[2];
+    // all
+    i8 bias_lmap[4];
+    i8 bias_pc;
+    i8 bias_pclmap[4];  // all 4 are read ahead, then late-selected by bias_lmap_idx (needs TAGE)
+    // medium or higher
+    i8 ii_bias;
+    // full only
+    i8 f_bias;
+    i8 b_bias;
+    i8 i_bias;
+
+    u64 bias_lmap_idx;
+    u64 bias_pc_idx;
+    u64 bias_pclmap_idx;
+
+    u64 bias_BrIMLI_idx;
+    u64 bias_FHIST_idx;
+    u64 bias_BHIST_idx;
+    u64 bias_TaIMLI_idx;
+};
+
 struct ahead_queue_el {
     // struct bb_tage_entry lookup[MAX_NCOMPONENTS][1<<LOG2_MAX_NFULL_CODES];
     // struct bb_tage_entry *base_lookup;  // base_lookup[nbase_codes];
     // struct bb_tage_entry *tc_lookup;    // tc_lookup[ntagged_components][ntc_codes];
     struct bb_tage_entry base_lookup;   // base_lookup;
     struct bb_tage_entry *tc_lookup;    // tc_lookup[ntagged_components];
+    struct ahead_sc_slot *sc;           // sc[nbranch_slots]
 
     u64     *idx;                       // idx[ncomponents];
     tag_t   *tag;                       // tag[ntagged_components];
@@ -1928,6 +1963,7 @@ struct ahead_queue_el {
                                         // tc_lookup[0], tag[0] are invalid accesses
     u64     base_code;
     u64     tc_code;
+    u64     sc_code;
 
     // answer key
     struct basic_block real_sb;
@@ -1962,6 +1998,7 @@ struct ahead_bb_tage {
     u64 tc_ahead_ncycles;
     u64 sc_ahead_ncycles;
     u64 max_ahead_ncycles;
+    u8 sc_setting;
     // u64 ahead_ncycles;
     // u64 select_ncycles; // not really used except in setup
     // u64 lookup_ncycles; // not really used except in setup
@@ -1977,7 +2014,7 @@ struct ahead_bb_tage {
 
     u64 nflushes;
     // u64 ndecode_resteers;
-    struct sc sc;
+    struct sc *sc;  // sc[nbranch_slots]; histories (IMLI, FHIST, BBHIST...) are global, so only sc[0]'s are maintained
 
     // scratch
     u64     *_idx;  // _idx[ncomponents]
@@ -2022,7 +2059,7 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     const u64 max_ahead_ncycles = max(cfg->base_ahead_ncycles, max(cfg->tc_ahead_ncycles, cfg->sc_ahead_ncycles));
     tage.base_ahead_ncycles = cfg->base_ahead_ncycles;
     tage.tc_ahead_ncycles   = cfg->tc_ahead_ncycles;
-    // tage.sc_ahead_ncycles   = cfg->sc_ahead_ncycles;
+    tage.sc_ahead_ncycles   = cfg->sc_ahead_ncycles;
     tage.max_ahead_ncycles  = max_ahead_ncycles;
 
     const struct sub_block_shape *sb_shape = &cfg->sb_shape;
@@ -2030,11 +2067,11 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     const u64 nsb_codes = sb_shape->nbranch_slots + 1;
     u64 nbase_codes = 1;
     u64 ntc_codes   = 1;
-    // u64 nsc_codes   = 1;
+    u64 nsc_codes   = 1;
     for (u64 i = 0; i < max_ahead_ncycles; ++i) {
         if (i < cfg->base_ahead_ncycles)nbase_codes *= nsb_codes;
         if (i < cfg->tc_ahead_ncycles)  ntc_codes   *= nsb_codes;
-        // if (i < cfg->sc_ahead_ncycles)  nsc_codes   *= nsb_codes;
+        if (i < cfg->sc_ahead_ncycles)  nsc_codes   *= nsb_codes;
     }
 
     {
@@ -2050,14 +2087,17 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
         struct bb_tage_entry *tc_lookup_base = arena_push_array(a, tc_lookup_base,   queue_depth*ntagged_components);
         u64     *idx_base = arena_push_array(a, idx_base, queue_depth*ncomponents);
         tag_t   *tag_base = arena_push_array(a, tag_base, queue_depth*ntagged_components);
+        struct ahead_sc_slot *sc_base = arena_push_array(a, sc_base, queue_depth*sb_shape->nbranch_slots);
         for (u64 i = 0; i < queue_depth; ++i) {
             q->els[i].tc_lookup = tc_lookup_base- 1;// -1 bias
             q->els[i].idx       = idx_base;
             q->els[i].tag       = tag_base      - 1;// -1 bias
+            q->els[i].sc        = sc_base;
 
             tc_lookup_base  += ntagged_components;
             idx_base        += ncomponents;
             tag_base        += ntagged_components;
+            sc_base         += sb_shape->nbranch_slots;
         }
     }
     const u64 nbase_entries     = (1ull << idx_nbits) * nbase_codes;
@@ -2092,7 +2132,12 @@ struct ahead_bb_tage ahead_bb_tage_init(struct arena *a, const struct _ahead_bb_
     tage.rng            = cfg->tage_cfg.rng_seed;
     tage.nflushes       = 0;
 
-    // tage.sc = sc_init(a, cfg->tage_cfg.sc_setting, nentries_per_c);
+    __Assert(idx_nbits_ge6(idx_nbits));
+    tage.sc_setting = cfg->tage_cfg.sc_setting;
+    tage.sc = arena_push_array(a, tage.sc, sb_shape->nbranch_slots);
+    const u64 nentries_per_sc = (1ull << idx_nbits) * nsc_codes;
+    for (u64 i = 0; i < sb_shape->nbranch_slots; ++i)
+        tage.sc[i] = sc_init(a, cfg->tage_cfg.sc_setting, nentries_per_sc);
 
     tage._idx = arena_push_array(a, tage._idx, ncomponents);
     tage._tag = arena_push_array(a, tage._tag, ncomponents);
@@ -2117,15 +2162,15 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         //  - i = 3     := fallthrough
     const u64 base_ahead_ncycles= t->base_ahead_ncycles;
     const u64 tc_ahead_ncycles  = t->tc_ahead_ncycles;
-    // const u64 sc_ahead_ncycles  = t->sc_ahead_ncycles;
+    const u64 sc_ahead_ncycles  = t->sc_ahead_ncycles;
     const u64 max_ahead_ncycles = t->max_ahead_ncycles;
     u64 nbase_codes = 1;
     u64 ntc_codes   = 1;
-    // u64 nsc_codes   = 1;
+    u64 nsc_codes   = 1;
     for (u64 i = 0; i < max_ahead_ncycles; ++i) {
         if (i < base_ahead_ncycles) nbase_codes *= nsb_codes;
         if (i < tc_ahead_ncycles)   ntc_codes   *= nsb_codes;
-        // if (i < sc_ahead_ncycles)   nsc_codes   *= nsb_codes;
+        if (i < sc_ahead_ncycles)   nsc_codes   *= nsb_codes;
     }
 
     struct ahead_queue *q = &t->q;
@@ -2161,6 +2206,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
     {
         u64 base_code   = 0;
         u64 tc_code     = 0;
+        u64 sc_code     = 0;
         for (u64 i = bb_idx; i < min(bb_idx + max_ahead_ncycles, sb_trace->nbbs); ++i) {
             const struct basic_block *sb = &sb_trace->bbs[i];
             const b8 exits  = sb->nbranches && sb->b_infos[sb->nbranches-1].take;
@@ -2168,12 +2214,13 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
 
             if ((i - bb_idx) < base_ahead_ncycles)  base_code   = base_code*nsb_codes   + digit;
             if ((i - bb_idx) < tc_ahead_ncycles)    tc_code     = tc_code*nsb_codes     + digit;
+            if ((i - bb_idx) < sc_ahead_ncycles)    sc_code     = sc_code*nsb_codes     + digit;
         }
 
-        // struct ahead_queue_el *push_0   = &q->els[(q->tail - max_ahead_ncycles) & mask_from_nbits(q->log2_depth)]; // crap which can be read combinationally (e.g. bias_gen, or <usually> base table)
+        struct ahead_queue_el *push_0   = &q->els[(q->tail - max_ahead_ncycles) & mask_from_nbits(q->log2_depth)]; // crap which can be read combinationally (e.g. bias_gen, or <usually> base table)
         struct ahead_queue_el *push_base= &q->els[(q->tail - (max_ahead_ncycles - t->base_ahead_ncycles))   & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_tc  = &q->els[(q->tail - (max_ahead_ncycles - t->tc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
-        // struct ahead_queue_el *push_sc  = &q->els[(q->tail - (max_ahead_ncycles - t->sc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
+        struct ahead_queue_el *push_sc  = &q->els[(q->tail - (max_ahead_ncycles - t->sc_ahead_ncycles))     & mask_from_nbits(q->log2_depth)];
         struct ahead_queue_el *push_max = &q->els[q->tail & mask_from_nbits(q->log2_depth)];
 
         tage_compute_idxs_and_tags(
@@ -2192,6 +2239,45 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
             push_tc->tc_code = tc_code;
             push_tc->tag[ci] = t->_tag[ci];
             push_tc->tc_lookup[ci] = t->tc_entries[ci*nentries_per_tc + push_tc->idx[ci]*ntc_codes + tc_code];
+        }
+
+        if (t->sc_setting >= SC_LOW) {
+            const struct sc *hist = &t->sc[0];
+            const u64 BHIST     = hist->BrIMLI == 0 ? hist->BBHIST : ((hist->BBHIST & 15) + (hist->BrIMLI << 6)) ^ (hist->BrIMLI >> 4);
+            const u64 F_TaIMLI  = (hist->TaIMLI == 0 || hist->TaIMLI == hist->BrIMLI) ? bb->GH : hist->TaIMLI;
+            const u64 F_BrIMLI  = hist->BrIMLI == 0 ? phr : hist->BrIMLI;
+
+            push_sc->sc_code = sc_code;
+            for (u64 i = 0; i < sb_shape->nbranch_slots; ++i) {
+                const struct sc *sc = &t->sc[i];
+
+                // read combinationally
+                struct ahead_sc_slot *slot = &push_0->sc[i];
+                slot->update_threshold = sc->update_threshold;
+                slot->bias_gen = sc->bias_gen;
+                memcpy(slot->bias_lm,   sc->bias_lm,    sizeof(slot->bias_lm));
+                memcpy(slot->bias_ap,   sc->bias_ap,    sizeof(slot->bias_ap));
+                memcpy(slot->bias_lmap, sc->bias_lmap,  sizeof(slot->bias_lmap));
+
+                // read ahead
+                slot = &push_sc->sc[i];
+                slot->bias_pc_idx       = (entry_pcw ^ (entry_pcw >> (idx_nbits - 5))) & mask_from_nbits(idx_nbits);
+                slot->bias_BrIMLI_idx   = (((entry_pcw        ^ F_BrIMLI    ^ (entry_pcw >> (idx_nbits - 6))))) & mask_from_nbits(idx_nbits); relies_on(idx_nbits_ge6(idx_nbits));
+                slot->bias_FHIST_idx    = (((entry_pcw        ^ hist->FHIST ^ (entry_pcw >> (idx_nbits - 3))))) & mask_from_nbits(idx_nbits);
+                slot->bias_BHIST_idx    = (((entry_pcw        ^ BHIST       ^ (entry_pcw >> (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
+                slot->bias_TaIMLI_idx   = ((((entry_pcw >> 4) ^ F_TaIMLI    ^ (entry_pcw << (idx_nbits - 4))))) & mask_from_nbits(idx_nbits);
+
+                slot->bias_pc = sc->bias_pc[slot->bias_pc_idx*nsc_codes + sc_code];
+                for (u64 lmap = 0; lmap < 4; ++lmap)
+                    slot->bias_pclmap[lmap] = sc->bias_pclmap[(slot->bias_pc_idx ^ (lmap << (idx_nbits - 2)))*nsc_codes + sc_code];
+                if (t->sc_setting >= SC_MEDIUM)
+                    slot->ii_bias = sc->ii_bias[slot->bias_BrIMLI_idx*nsc_codes + sc_code];
+                if (t->sc_setting == SC_HIGH) {
+                    slot->f_bias = sc->f_bias[slot->bias_FHIST_idx*nsc_codes + sc_code];
+                    slot->b_bias = sc->b_bias[slot->bias_BHIST_idx*nsc_codes + sc_code];
+                    slot->i_bias = sc->i_bias[slot->bias_TaIMLI_idx*nsc_codes + sc_code];
+                }
+            }
         }
 
         push_max->real_sb = *bb;
@@ -2230,6 +2316,9 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
 
     struct bb_tage_entry **lookup_ti_entries = t->_lookup_ti_entries;
     struct bb_tage_entry **update_ti_entries = t->_update_ti_entries;
+
+    b8 sc_low_right = 0;
+    b8 sc_all_right = 0;
 
     // 1. lookup phase
     {
@@ -2292,6 +2381,57 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
 #ifdef USE_HCPRED
             if (hcpred_pred     && (pcw == (line_pcw + hcpred_woff))    ) hcpred_end_pcw    = pcw;
 #endif
+        }
+
+        if (t->sc_setting >= SC_LOW) {
+            // TAGE's opinion on a slot: not-taken before its exit, taken at its exit, none (conf 0) after its exit.
+            // Exit at the lowest slot whose final direction is taken
+            const u8 provider_conf = provider_ci
+                ?    (llabs(2 * ((i64)provider_e->ctr - 4) + 1)) >> 1
+                : 3*((llabs(2 * ((i64)provider_e->sc  - 2) + 1)) >> 1);
+            pc_t sc_low_end_pcw = next_line_pcw;
+            pc_t sc_all_end_pcw = next_line_pcw;
+            pred_end_pcw        = next_line_pcw;
+
+            for (u64 i = ncond_branches; i--;) { // highest slot first, so the lowest taken slot has the last word
+                struct ahead_sc_slot *slot  = &pull->sc[i];
+                const pc_t pcw              = bb->b_infos[i].pcw;
+                const b8 slot_provider_pred = pcw == provider_end_pcw;
+                const b8 slot_hcpred_pred   = pcw == hcpred_end_pcw;
+                const u8 tage_conf          = pcw > provider_end_pcw ? 0 : provider_conf;
+
+                slot->bias_lmap_idx     = slot_provider_pred | (slot_hcpred_pred << 1);  // 0..3
+                slot->bias_pclmap_idx   = slot->bias_pc_idx ^ (slot->bias_lmap_idx << (idx_nbits - 2));
+
+                i64 sc_sum = 0;
+                if (t->sc_setting == SC_LOW) {
+                    sc_sum += incval(slot->bias_gen);
+                    sc_sum += incval(slot->bias_lm[slot_provider_pred]);
+                    sc_sum += incval(slot->bias_ap[slot_hcpred_pred]);
+                }
+                sc_sum += incval(slot->bias_lmap[slot->bias_lmap_idx]);
+                sc_sum += incval(slot->bias_pc)*2;
+                sc_sum += incval(slot->bias_pclmap[slot->bias_lmap_idx]);
+                slot->sc_low_sum_pred = sc_sum >= 0;
+
+                if (t->sc_setting >= SC_MEDIUM) {
+                    i64 sum_full = incval(slot->ii_bias);
+                    if (t->sc_setting == SC_HIGH)
+                        sum_full += incval(slot->f_bias) + incval(slot->b_bias) + incval(slot->i_bias);
+                    sc_sum += 2*sum_full;
+                }
+                slot->sc_all_sum_pred   = sc_sum >= 0;
+                slot->sc_sum            = sc_sum;
+
+                // TAGECONF = (abs(2 * gtable[HitBank][GGI[HitAssoc][HitBank] + HitAssoc].ctr + 1)) >> 1;
+                // pred_taken = (TAGECONF != 3) || (abs(SUMSC) >= updatethreshold / 2) ? SCPRED : LongestMatchPred;
+                const b8 slot_pred = (tage_conf != 3) || (llabs(sc_sum) >= slot->update_threshold/2) ? slot->sc_all_sum_pred : slot_provider_pred;
+                if (slot->sc_low_sum_pred)  sc_low_end_pcw  = pcw;
+                if (slot->sc_all_sum_pred)  sc_all_end_pcw  = pcw;
+                if (slot_pred)              pred_end_pcw    = pcw;
+            }
+            sc_low_right = sc_low_end_pcw == real_end_pcw;
+            sc_all_right = sc_all_end_pcw == real_end_pcw;
         }
 
         const b8 pred_right       = pred_end_pcw      == real_end_pcw;
@@ -2448,6 +2588,32 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         const b8 hcpred_right    = hcpred_end_pcw    == real_end_pcw;
 #endif
 
+        // update sc: every executed slot trains with its own direction
+        for (u64 i = 0; t->sc_setting >= SC_LOW && i < ncond_branches; ++i) {
+            struct sc *sc = &t->sc[i];
+            const struct ahead_sc_slot *slot = &pull->sc[i];
+            const b8 take_i = bb->b_infos[i].take;
+            if ((slot->sc_all_sum_pred != take_i) || (llabs(slot->sc_sum) < sc->update_threshold)) {
+                scn_update(sc->update_threshold, WIDTHRES, slot->sc_all_sum_pred != take_i);
+
+                if (t->sc_setting == SC_LOW) {
+                    sscn_update(sc->bias_gen,                               PERCWIDTH, take_i);
+                    sscn_update(sc->bias_lm[slot->bias_lmap_idx & 1],       PERCWIDTH, take_i);
+                    sscn_update(sc->bias_ap[slot->bias_lmap_idx >> 1],      PERCWIDTH, take_i);
+                }
+                sscn_update(sc->bias_lmap[slot->bias_lmap_idx],                                     PERCWIDTH, take_i);
+                sscn_update(sc->bias_pc[slot->bias_pc_idx*nsc_codes + pull->sc_code],               PERCWIDTH, take_i);
+                sscn_update(sc->bias_pclmap[slot->bias_pclmap_idx*nsc_codes + pull->sc_code],       PERCWIDTH, take_i);
+                if (t->sc_setting >= SC_MEDIUM)
+                    sscn_update(sc->ii_bias[slot->bias_BrIMLI_idx*nsc_codes + pull->sc_code],       PERCWIDTH, take_i);
+                if (t->sc_setting == SC_HIGH) {
+                    sscn_update(sc->f_bias[slot->bias_FHIST_idx*nsc_codes + pull->sc_code],         PERCWIDTH, take_i);
+                    sscn_update(sc->b_bias[slot->bias_BHIST_idx*nsc_codes + pull->sc_code],         PERCWIDTH, take_i);
+                    sscn_update(sc->i_bias[slot->bias_TaIMLI_idx*nsc_codes + pull->sc_code],        PERCWIDTH, take_i);
+                }
+            }
+        }
+
         // update provider
         if (provider_right) {
             // reinforce (toward the edge)
@@ -2471,7 +2637,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
         }
 
 #ifdef USE_HCPRED
-        if (provider_right != alt_right)
+        if ((provider_right != alt_right) && (t->sc_setting == SC_NONE || provider_right || sc_all_right))
             provider_e->u = scn_next(provider_e->u, 2, provider_right);
 
         if ((hcpred_right != provider_right) && is_provider_na)
@@ -2484,7 +2650,7 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
             t->use_alt_on_na = sscn_next(t->use_alt_on_na, 4, alt_right);
 #endif
 
-        if (!pred_right  && !provider_right && provider_ci < (ncomponents-1)) {
+        if (!(t->sc_setting == SC_NONE ? pred_right : sc_low_right) && !provider_right && provider_ci < (ncomponents-1)) {
             const u64 start_ci = provider_ci + 1;
 
             u64 alloc_ci;
@@ -2545,6 +2711,33 @@ UPDATE_HISTORY:;
         }
 
         update_ghr(&ghr, take_i);
+
+        // same as tage_update
+        struct sc *sc       = &t->sc[0];
+        const u64 pcw       = bb->b_infos[i].pcw;
+        const u64 targetw   = bb->b_infos[i].targetw;
+        const u64 imli_max  = mask_from_nbits(idx_nbits);
+        if (take_i && targetw > pcw)
+            sc->FHIST = (sc->FHIST << 3) ^ targetw ^ (pcw << 1);
+        if (!bb->b_infos[i].jalr && take_i && targetw < pcw) {
+            const u64 target_region = targetw  >> SC_REGION_NBITS;
+            const u64 pc_region     = pcw      >> SC_REGION_NBITS;
+
+            if (target_region == sc->LastBack) {
+                sc->TaIMLI += sc->TaIMLI < imli_max;
+            } else {
+                sc->BBHIST = (sc->BBHIST << 1) ^ sc->LastBack;
+                sc->TaIMLI = 0;
+            }
+            if (pc_region == sc->LastBackPC) {
+                sc->BrIMLI += sc->BrIMLI < imli_max;
+            } else {
+                sc->BBHIST = (sc->BBHIST << 1) ^ sc->LastBackPC;
+                sc->BrIMLI = 0;
+            }
+            sc->LastBack    = target_region;
+            sc->LastBackPC  = pc_region;
+        }
     }
 
     #undef USE_HCPRED
@@ -2762,8 +2955,8 @@ int main(int argc, char **argv)
             ++branch_trace.nbranches;
         }
     }
-    if (branch_trace.nbranches < 1000)
-        return 0;
+    // if (branch_trace.nbranches < 1000)
+    //     return 0;
 
     const struct sub_block_shape sb_64B3S  = {
         .align_nbits    = 4, // log2(64B / (4B/word)) = 4
@@ -2971,6 +3164,7 @@ int main(int argc, char **argv)
             // u64 tc_Ls[] = {2, 4, 8, 16};
             // u64 tc_Ls[] = {4, 8, 16, 32};
             u64 tc_Ls[] = {2, 4, 8, 16, 32, 64};
+            // @Todo: find a single-branch that beats ahead_bb_tage. It should be possible.
             struct _tage_config cfg = {
                 .rng_seed   = rng_seed,
                 // .rng_seed   = XORSHIFT64_INITIAL,
