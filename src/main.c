@@ -148,7 +148,7 @@ struct array {
 
 static_assumption(HOST_IS_LITTLE_ENDIAN, __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
 static inline b8 mask_fits_u64(u64 nbits) {return nbits <= 64;}
-static inline b8 idx_nbits_ge6(b8 nbits) {return nbits >= 6;}
+static inline b8 idx_nbits_ge6(u64 nbits) {return nbits >= 6;}
 
 // #define DW_NBYTES       8       // double word (= u64)
 #define waddr_from_baddr(b)     ((b) >> 2) // word address from byte address
@@ -1122,7 +1122,7 @@ struct sc {
     u64 BBHIST;
 };
 
-enum u8 {
+enum : u8 {
     SC_NONE     = 0,
     SC_LOW      = 1,// SC in predictor.h
     SC_MEDIUM   = 2,// SCMEDIUM
@@ -1762,6 +1762,12 @@ is encountered for the first time; adding a valid bit fixes this.) If base entry
 branch as taken. ahead_bb_tage still lags because training is split across the full_code rows
 
 Both fixes are deferred because they only promise cold miss reductions.
+
+@CORRECTION: The first-encounter explanation is NOT enough to explain the full gap (and Seznec's design seems to work
+better **even for tagged tables**). Try test_bb_vs_perbranch.c on -O1/2. When you get multiple hard-to-predict branches
+in the same sub-block, design 1 will suffer from more steady state mispredictions too since it only learns one exit.
+The explanation seemed sufficient for course workloads because they almost never contain more than 1 hard-to-predict
+conditional branch per sub-block.
 */
 void bb_tage_update(struct bb_tage *t, const struct basic_block *bb, const struct sub_block_shape *btb_sb_shape)
 {
@@ -2127,9 +2133,6 @@ struct ahead_queue_el {
     u64     base_code;
     u64     tc_code;
     u64     sc_code;
-
-    // answer key
-    struct basic_block real_sb;
 };
 
 struct ahead_queue {
@@ -2448,7 +2451,6 @@ void ahead_bb_tage_update(struct ahead_bb_tage *t, const struct basic_block_trac
             }
         }
 
-        push_max->real_sb = *bb;
         ++q->tail;
     }
 
@@ -3344,8 +3346,8 @@ int main(int argc, char **argv)
     }
 
     // >>>> 2b): non-deterministic predictors
-    // #define NRNG_SEEDS 16
-    #define NRNG_SEEDS 64
+    #define NRNG_SEEDS 4
+    // #define NRNG_SEEDS 64
     u64 tage_pure_nflushes      [NRNG_SEEDS];
     u64 tage_sc_low_nflushes    [NRNG_SEEDS];
     u64 tage_sc_medium_nflushes [NRNG_SEEDS];
