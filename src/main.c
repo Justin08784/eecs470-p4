@@ -1612,6 +1612,7 @@ UPDATE_HISTORY:;
 
 struct basic_block {
     pc_t entry_pcw;
+    pc_t next_pcw;  // exclusive end
     u64 nbranches;
     const struct branch_info *b_infos; // slice into backing hist.b_nfos
 
@@ -3027,6 +3028,7 @@ struct basic_block_trace write_bb_trace(
         // 1. close blocks that cannot hold b_info (ghr/phr exclude b_info)
         // sub-block rule 1 (line boundary): close the open sub-block, then every branch-less line before this branch
         while (curr_line_pcw != (b_info->pcw & ~align_mask)) {
+            open.next_pcw = curr_line_pcw + (align_mask + 1);
             *(struct basic_block *)arena_push_one(a, bbs) = open;
             ++nbbs;
 
@@ -3043,6 +3045,7 @@ struct basic_block_trace write_bb_trace(
 
         // sub-block rule 2 (slots full)
         if (open.nbranches >= sb_shape->nbranch_slots) {
+            open.next_pcw = b_info->pcw;
             *(struct basic_block *)arena_push_one(a, bbs) = open;
             ++nbbs;
 
@@ -3064,6 +3067,7 @@ struct basic_block_trace write_bb_trace(
 
         // 3. a taken b_info ends its block; the next starts at the target (ghr/phr include b_info)
         if (b_info->take) {
+            open.next_pcw = b_info->pcw + 1; // @Todo: relies_on to ensure pcw does not overflow to 0
             *(struct basic_block *)arena_push_one(a, bbs) = open;
             ++nbbs;
 
@@ -3081,6 +3085,7 @@ struct basic_block_trace write_bb_trace(
 
     // the last sequential run: [open.entry_pcw, next_pcw), possibly empty
     while (open.entry_pcw < trace->next_pcw) {
+        open.next_pcw = min(curr_line_pcw + (align_mask + 1), trace->next_pcw);
         *(struct basic_block *)arena_push_one(a, bbs) = open;
         ++nbbs;
 
@@ -3312,28 +3317,43 @@ void *thread_main(void *param_thread_id)
             const struct basic_block *bbs = icache_line_access_trace.bbs;
             const u64 nbbs = icache_line_access_trace.nbbs;
 
-            u64 ncold_misses = 0;
-            u64 *dw_accessed = bitvector_push(persist, div_rup(BIN_NDWORDS, 64));
             u64 *next_from_dw = arena_push_array(persist, next_from_dw, BIN_NDWORDS);
             u64 *next = arena_push_array(persist, next, nbbs);
             for (u64 i = 0; i < BIN_NDWORDS; ++i)
                 next_from_dw[i] = UINT64_MAX;
 
+            u64 _ninsns_sanity_check = 0;
             for (u64 i = 0; i < nbbs; ++i) {
                 const u64 bb_idx = nbbs-1 - i;
                 const pc_t dw = dwaddr_from_waddr(bbs[bb_idx].entry_pcw);
 
-                ncold_misses += !bitvector_qry(dw_accessed, dw);
-                bitvector_set(dw_accessed, dw);
                 next[bb_idx] = next_from_dw[dw];
                 next_from_dw[dw] = bb_idx;
+                _ninsns_sanity_check += bbs[bb_idx].next_pcw - bbs[bb_idx].entry_pcw;
+            }
+            __Assert(cpu.ninsns == _ninsns_sanity_check);
+
+            u64 *dw_accessed = bitvector_push(persist, div_rup(BIN_NDWORDS, 64));
+            u64 ncold_misses = 0;
+            u64 ninsns_from_cold_misses = 0;
+            for (u64 bb_idx = 0; bb_idx < nbbs; ++bb_idx) {
+                const pc_t dw = dwaddr_from_waddr(bbs[bb_idx].entry_pcw);
+
+                if (!bitvector_qry(dw_accessed, dw)) {
+                    ++ncold_misses;
+                    ninsns_from_cold_misses += bbs[bb_idx].next_pcw - bbs[bb_idx].entry_pcw;
+                }
+
+                bitvector_set(dw_accessed, dw);
             }
 
             // assume fully associative cache
-            const u64 cache_ndws[] = {1, 2, 4, 8, 16, 32, 64};
+            // - icache course limit : 256B (32 DWs)
+            // - +4 DW victim cache gives 36 DW capacity at most
+            const u64 cache_ndws[] = {1, 2, 4, 8, 16, 32, 36, 64};
             const f64 memory_throughput_dw_per_cycle = 1.0;
-            printf("nbbs: %llu, ncold_misses: %llu\n", nbbs, ncold_misses);
-            printf("cache_ndw | nmisses | nmisses (cold excluded) | max IPC\n");
+            printf("ndw_accesses: %llu, ndw_cold_misses: %llu, ninsns_from_cold_misses: %llu, \n", nbbs, ncold_misses, ninsns_from_cold_misses);
+            printf("cache_ndw | nmisses (\" cold excluded) | max IPC (\" cold excluded)\n");
             for (u64 ndw_i = 0; ndw_i < carray_len(cache_ndws); ++ndw_i) {
                 const u64 cache_ndw = cache_ndws[ndw_i];
                 __Assert(cache_ndw <= 64);
@@ -3382,7 +3402,13 @@ void *thread_main(void *param_thread_id)
                     cache_next[read_way] = next[i];
 
                 }
-                printf("%4llu %8llu (%8llu) %8.2f\n", cache_ndw, nmisses, nmisses - ncold_misses, memory_throughput_dw_per_cycle*(f64)cpu.ninsns/(f64)nmisses);
+                printf("%4llu %8llu (%8llu) %8.2f (%8.2f)\n",
+                    cache_ndw,
+                    nmisses,
+                    nmisses - ncold_misses,
+                    memory_throughput_dw_per_cycle*(f64)cpu.ninsns/(f64)nmisses,
+                    memory_throughput_dw_per_cycle*((f64)(cpu.ninsns - ninsns_from_cold_misses))/((f64)(nmisses - ncold_misses))
+                );
 
             }
 
