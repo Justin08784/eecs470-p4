@@ -157,6 +157,7 @@ static inline b8 idx_nbits_ge6(u64 nbits) {return nbits >= 6;}
 #define waddr_from_baddr(b)     ((b) >> 2) // word address from byte address
 #define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
 #define dwaddr_from_waddr(b)    ((b) >> 1) // double-word address from word address
+#define baddr_from_waddr(w)     ((w) << 2)
 
 #define BIN_NBYTES      0x10000 // 65536 B
 #define BIN_NWORDS      (waddr_from_baddr(BIN_NBYTES))
@@ -2953,15 +2954,27 @@ UPDATE_HISTORY:;
     #undef USE_HCPRED
 }
 
-// assumes starting address pc is 0
+struct branch_trace {
+    struct branch_info *b_infos;
+    u64 nbranches;
+    pc_t start_pcw; // pcw of first instruction executed (inclusive bound)
+    pc_t next_pcw;  // pcw of the next instruction that would have executed (exclusive bound)
+                    // if -c terminated on a taken branch, next_pcw is the branch's targetw. else last executed insn's pcw + 1
+        // start_pcw ... branch_0 ... branch_1 ... branch_{nbranches-1} ... next_pcw
+        // every "..." is a contiguous run of instructions
+        // we need start_pcw and next_pcw to act as logical branches to delimit the edge runs
+};
+
 // @Todo: need to audit
 struct basic_block_trace write_bb_trace(
     struct arena *a,
-    const struct branch_info *b_infos,
-    u64 nb_infos,
+    const struct branch_trace *trace,
     const struct sub_block_shape *sb_shape
 )
 {
+    const struct branch_info *b_infos = trace->b_infos;
+    u64 nb_infos = trace->nbranches;
+
     static const struct sub_block_shape full_bb_shape = {
         .align_nbits    = PCW_NBITS,
         .nbranch_slots  = UINT64_MAX
@@ -2976,8 +2989,11 @@ struct basic_block_trace write_bb_trace(
     }
 
     const pc_t align_mask = mask_from_nbits(sb_shape->align_nbits);
-    struct basic_block open = {.b_infos=b_infos};
-    pc_t curr_line_pcw = 0;
+    struct basic_block open = {
+        .entry_pcw  = trace->start_pcw,
+        .b_infos    = b_infos
+    };
+    pc_t curr_line_pcw = trace->start_pcw & ~align_mask;
     u64 ghr = 0;
     u64 phr = 0;
     u64 GH  = 0;
@@ -3040,10 +3056,20 @@ struct basic_block_trace write_bb_trace(
         }
     }
 
-    // the trace ended on a not-taken branch
-    if (open.nbranches > 0) {
+    // the last sequential run: [open.entry_pcw, next_pcw), possibly empty
+    while (open.entry_pcw < trace->next_pcw) {
         *(struct basic_block *)arena_push_one(a, bbs) = open;
         ++nbbs;
+
+        curr_line_pcw += align_mask + 1;
+        open = (struct basic_block) {
+            .entry_pcw  = curr_line_pcw,
+            .nbranches  = 0,
+            .b_infos    = b_infos + nb_infos,
+            .ghr        = ghr,
+            .phr        = phr,
+            .GH         = GH
+        };
     }
 
     return (struct basic_block_trace) {.bbs=bbs, .nbbs=nbbs};
@@ -3082,11 +3108,13 @@ int main(int argc, char **argv)
 {
     struct arena *persist   = arena_alloc(64*GB, 1*MB);
     struct arena *temp      = arena_alloc(64*GB, 1*MB);
+    const pc_t start_pcw    = 0;
 
     // >> PHASE 1: collect traces
     struct cpu cpu = {0};
     u64 max_ninsns = UINT64_MAX;
     {
+        cpu.pc  = baddr_from_waddr(start_pcw);
         cpu.mem = arena_push_array(persist, cpu.mem, BIN_NBYTES);
         cpu.mem_origin_insn_id = arena_push_array(persist, cpu.mem_origin_insn_id, BIN_NBYTES);
         FILE *bin_file = NULL;
@@ -3108,16 +3136,14 @@ int main(int argc, char **argv)
     // u64 *branches_seen          = bitvector_push(persist, div_rup(BIN_NWORDS, 64)); // branches encountered in execution so far; bitvector indexed by word
     // u64 ncold_target_misses     = 0;
 
-    struct branch_history {
-        struct branch_info *b_infos;
-        u64 nbranches;
-    } branch_trace = {
+    struct branch_trace branch_trace = {
         .b_infos    = arena_align(persist, __alignof__(*branch_trace.b_infos)),
         .nbranches  = 0
     };
 
     /* @WARNING: do not allocate to persist until the step loop ends */
 
+    branch_trace.start_pcw = waddr_from_baddr(cpu.pc);
     for (struct insn_info insn_info; cpu.ninsns < max_ninsns && !cpu.halt;) {
         step(&cpu, &insn_info);
 
@@ -3166,6 +3192,8 @@ int main(int argc, char **argv)
             ++branch_trace.nbranches;
         }
     }
+    branch_trace.next_pcw = waddr_from_baddr(cpu.pc);
+
     // if (branch_trace.nbranches < 1000)
     //     return 0;
 
@@ -3173,21 +3201,25 @@ int main(int argc, char **argv)
     {
         // belady cache replacement for icache
 
-        struct arena_mark snap = arena_snap(temp);
-
         // - word-indexed data cache to store more scattered accesses (unsure if keep icache at dw-indexed)
         // - (novelty?): load balancing across reuse windows (pull line prefetches and dirty line writebacks into earlier,
         // less-busier windows, even ahead of prefetch distance)
         // - see if Belady access patterns repeat
+        // - compare against NRU, LRU etc.
+
+        struct arena_mark snap = arena_snap(temp);
+
         const struct sub_block_shape sb_cache_line = {
             .align_nbits    = 1, // double-word, log2(8B / (4B/word)) = 1
             .nbranch_slots  = UINT64_MAX
         };
 
-        struct basic_block_trace icache_line_access_trace = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, &sb_cache_line); // @Fixme: this is an abuse of the function
+        struct basic_block_trace icache_line_access_trace = write_bb_trace(persist, &branch_trace, &sb_cache_line);
         const struct basic_block *bbs = icache_line_access_trace.bbs;
         const u64 nbbs = icache_line_access_trace.nbbs;
 
+        u64 ncold_misses = 0;
+        u64 *dw_accessed = bitvector_push(temp, div_rup(BIN_NDWORDS, 64));
         u64 *next_from_dw = arena_push_array(temp, next_from_dw, BIN_NDWORDS);
         u64 *next = arena_push_array(temp, next, nbbs);
         for (u64 i = 0; i < BIN_NDWORDS; ++i)
@@ -3196,70 +3228,72 @@ int main(int argc, char **argv)
         for (u64 i = 0; i < nbbs; ++i) {
             const u64 bb_idx = nbbs-1 - i;
             const pc_t dw = dwaddr_from_waddr(bbs[bb_idx].entry_pcw);
-            // struct basic_block
+
+            ncold_misses += !bitvector_qry(dw_accessed, dw);
+            bitvector_set(dw_accessed, dw);
             next[bb_idx] = next_from_dw[dw];
             next_from_dw[dw] = bb_idx;
         }
 
         // assume fully associative cache
         const u64 cache_ndws[] = {1, 2, 4, 8, 16, 32, 64};
-        printf("nbbs:       %llu\n", nbbs);
+        const f64 memory_throughput_dw_per_cycle = 1.0;
+        printf("nbbs: %llu, ncold_misses: %llu\n", nbbs, ncold_misses);
+        printf("cache_ndw | nmisses | nmisses (cold excluded) | max IPC\n");
         for (u64 ndw_i = 0; ndw_i < carray_len(cache_ndws); ++ndw_i) {
+            const u64 cache_ndw = cache_ndws[ndw_i];
+            __Assert(cache_ndw <= 64);
+            u64     cache_vld = 0;
+            pc_t    cache_dw[cache_ndw];
+            u64     cache_next[cache_ndw]; // @Consider: accelerate with SIMD search over array, or max heap (if care)
 
-        const u64 cache_ndw = cache_ndws[ndw_i];
-        __Assert(cache_ndw <= 64);
-        u64     cache_vld = 0;
-        pc_t    cache_dw[cache_ndw];
-        u64     cache_next[cache_ndw]; // @Consider: accelerate with SIMD search over array, or max heap (if care)
+            u64 nmisses = 0;
+            for (u64 i = 0; i < nbbs; ++i) {
+                const pc_t dw = dwaddr_from_waddr(bbs[i].entry_pcw);
 
-        u64 nread_dws = 0;
-        for (u64 i = 0; i < nbbs; ++i) {
-            const pc_t dw = dwaddr_from_waddr(bbs[i].entry_pcw);
-
-            b8 hit = 0;
-            u64 read_way;
-            // trust only if full (i.e. all valid):
-            u64 victim_way  = 0;
-            u64 victim_next = 0;
-            for (u64 way = 0; way < cache_ndw; ++way) {
-                const b8 way_vld = (cache_vld >> way) & 1;
-                if (way_vld && (cache_dw[way] == dw)) {
-                    hit = 1;
-                    read_way = way;
-                }
-
-                if (cache_next[way] > victim_next) {
-                    victim_way  = way;
-                    victim_next = cache_next[way];
-                }
-            }
-
-            if (!hit) {
-                const b8 full = cache_vld == mask_from_nbits(cache_ndw);
-                ++nread_dws;
-                if (full) {
-                    if (next[i] >= victim_next) {
-                        // used later than everything in cache: read the block from main memory but do not store in cache
-                        continue;
+                b8 hit = 0;
+                u64 read_way;
+                // trust only if full (i.e. all valid):
+                u64 victim_way  = 0;
+                u64 victim_next = 0;
+                for (u64 way = 0; way < cache_ndw; ++way) {
+                    const b8 way_vld = (cache_vld >> way) & 1;
+                    if (way_vld && (cache_dw[way] == dw)) {
+                        hit = 1;
+                        read_way = way;
                     }
-                    read_way = victim_way;
-                } else {
-                    read_way = __builtin_ctzll((~cache_vld) & mask_from_nbits(cache_ndw));
+
+                    if (cache_next[way] > victim_next) {
+                        victim_way  = way;
+                        victim_next = cache_next[way];
+                    }
                 }
+
+                if (!hit) {
+                    const b8 full = cache_vld == mask_from_nbits(cache_ndw);
+                    ++nmisses;
+                    if (full) {
+                        if (next[i] >= victim_next) {
+                            // used later than everything in cache: read the block from main memory but do not store in cache
+                            continue;
+                        }
+                        read_way = victim_way;
+                    } else {
+                        read_way = __builtin_ctzll((~cache_vld) & mask_from_nbits(cache_ndw));
+                    }
+                }
+
+                cache_vld |= (1ull << read_way);
+                cache_dw[read_way] = dw;
+                cache_next[read_way] = next[i];
+
             }
-
-            cache_vld |= (1ull << read_way);
-            cache_dw[read_way] = dw;
-            cache_next[read_way] = next[i];
-
-        }
-        printf("%4llu nread_dws:  %llu\n", cache_ndw, nread_dws);
+            printf("%4llu %8llu (%8llu) %8.2f\n", cache_ndw, nmisses, nmisses - ncold_misses, memory_throughput_dw_per_cycle*(f64)cpu.ninsns/(f64)nmisses);
 
         }
 
         arena_rewind(snap);
     }
-
 
     // return 0;
 
@@ -3267,8 +3301,8 @@ int main(int argc, char **argv)
         .align_nbits    = 4, // log2(64B / (4B/word)) = 4
         .nbranch_slots  = 3
     };
-    // struct basic_block_trace bb_trace       = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, NULL);
-    struct basic_block_trace sb_64B3S_trace = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, &sb_64B3S);
+    // struct basic_block_trace bb_trace       = write_bb_trace(persist, &branch_trace, NULL);
+    struct basic_block_trace sb_64B3S_trace = write_bb_trace(persist, &branch_trace, &sb_64B3S);
 
     // >> PHASE 2: replay traces
     // >>>> 2a): deterministic predictors
