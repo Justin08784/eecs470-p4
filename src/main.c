@@ -104,9 +104,6 @@ struct bb_tage_vote {u64 ci; pc_t end_pcw; b8 take; b8 weak;};
 struct bb_tage_pred {struct bb_tage_vote provider, alt, hcpred, pred; b8 is_provider_na;};
 - add sc to bb_tage for completeness (if you care)
 
-- stack pointer engine that also does memory -> register renaming (see AMD's design)
-- switch TAGE tagged tables to Seznec's designs + write more hard test programs to expose BP differences
-
 @Cheese:
 - oracle "predictors": load an oracle script for BPU, prefetcher (with offline working set analysis to compute the perfect schedule),
 and memory dependence predictor per known course workload.  The script is losslessly compressed (and decompressed before reading).
@@ -114,6 +111,44 @@ Then each oracle "predictor" just walks the script. Maybe an FSM detects the cou
 prefix instruction length and loads the correct state from a reset state database. For unknown programs (first branch mispredict
 identifies the program as unknown), which includes hidden test programs, the default predictors are used (which train unconditionally).
 This is not to be confused with directly pre-loading the program which is forbidden for obvious reasons.
+
+@Todo:
+Some general strategies
+1. restriction (64KB address range, only a few RV32 instructions) allows for aggressive specialization
+2. "-O0" compilation of test programs disables most compiler optimizations, allowing the CPU to cosplay as an optimizing compiler
+
+- stack pointer engine that also does memory -> register renaming (see AMD's design; s0-relative renames)
+- performing immediate adds in the renamer
+- Apple's load value prediction + load address prediction
+- memory dependence speculation
+- Stable-load elimination (Constable, ETH Zürich and Intel)
+- dynamic hammock predication: for a hard-to-predict branch that skips over a short code run, execute the run
+unconditionally (and conditionally suppress its output) to avoid mispredict penalty
+- switch TAGE tagged tables to Seznec's designs + write more hard test programs to expose BP differences
+- memory renaming
+- estimate upperbound to ILP (from program's intrinsic serial dependence)
+- compress icache/dcache contents
+    1. on icache fill, re-encode common RV32 instructions into a private 16-bit format and leave the rest as raw 32-bit;
+    effective x2 to icache capacity; modify the decoder to operate on 16-bit format (and the raw 32-bit insns)
+    2. compress value bits
+        e.g. since memory is 64KB, every pointer fits in 16 bits
+        e.g. most alexnet's inputs and weights are between -5 and 10, which fit in 5 signed bits
+    3. online Huffman coding. Or use a codebook trained offline and hardwired ROM, over instruction fields.
+- early-exit multiply
+- strength reudction: e.g. weaken power of 2 multiplies to bit-shifts
+- abuse register file as a stack cache; keep stack slots in physical registers after their stores commit,
+leaving the 256 B dcache for arrays and globals.
+- Free writebacks. mem.sv performs a store even when it returns tag 0. At 5 ns, 15 tags leave about 6 of every 21 command slots unusable
+for loads, and stores sent in those slots still land. This is a testbench bug rather than a design idea, so it is the least defensible under the rules.
+- approximate Belady by looking ahead in FTQ; evict lines with no pending references
+- The renamer as an optimizing compiler. Key a table on (op, source physical registers, immediate) and reuse the existing destination on a hit.
+With memory renaming, this gives CSE and loop-invariant motion in hardware.
+    - On a repeat iteration of that convolution loop, I count about 20 of 118 instructions producing a new value, and 2 real loads instead of 47.
+    - You could then widen only fetch, rename and retire.
+    - Real compilers leave little of this redundancy. The prior art is register integration (Roth and Sohi, 2000).
+- A zero-range register (not modelled). One base/limit pair could represent the 40 KB that matrix_mult_rec clears, without writing it to memory.
+The testbench would have to read it at halt, as it already must for dirty cache lines.
+
 */
 
 #define ARENA_IMPLEMENTATION
