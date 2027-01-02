@@ -104,6 +104,9 @@ struct bb_tage_vote {u64 ci; pc_t end_pcw; b8 take; b8 weak;};
 struct bb_tage_pred {struct bb_tage_vote provider, alt, hcpred, pred; b8 is_provider_na;};
 - add sc to bb_tage for completeness (if you care)
 
+- stack pointer engine that also does memory -> register renaming (see AMD's design)
+- switch TAGE tagged tables to Seznec's designs + write more hard test programs to expose BP differences
+
 @Cheese:
 - oracle "predictors": load an oracle script for BPU, prefetcher (with offline working set analysis to compute the perfect schedule),
 and memory dependence predictor per known course workload.  The script is losslessly compressed (and decompressed before reading).
@@ -152,12 +155,15 @@ static inline b8 idx_nbits_ge6(u64 nbits) {return nbits >= 6;}
 
 // #define DW_NBYTES       8       // double word (= u64)
 #define waddr_from_baddr(b)     ((b) >> 2) // word address from byte address
-// #define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
+#define dwaddr_from_baddr(b)    ((b) >> 3) // double-word address from byte address
+#define dwaddr_from_waddr(b)    ((b) >> 1) // double-word address from word address
 
 #define BIN_NBYTES      0x10000 // 65536 B
 #define BIN_NWORDS      (waddr_from_baddr(BIN_NBYTES))
+#define BIN_NDWORDS     (dwaddr_from_baddr(BIN_NBYTES))
 _Static_assert(BIN_NBYTES && is_pow2(BIN_NBYTES) && !(BIN_NBYTES & 0b111)); // non-zero, pow2, and double-word aligned
 _Static_assert(BIN_NWORDS); // non-zero
+_Static_assert(BIN_NDWORDS);// non-zero
 #define NREGS           32
 #define PC_NBITS        (__builtin_ctzll(BIN_NBYTES))
 #define PCW_NBITS       (__builtin_ctzll(BIN_NWORDS))
@@ -3075,7 +3081,7 @@ static struct stats stats_from_u64s(const u64 *xs, u64 n)
 int main(int argc, char **argv)
 {
     struct arena *persist   = arena_alloc(64*GB, 1*MB);
-    // struct arena *temp      = arena_alloc(64*GB, 1*MB);
+    struct arena *temp      = arena_alloc(64*GB, 1*MB);
 
     // >> PHASE 1: collect traces
     struct cpu cpu = {0};
@@ -3162,6 +3168,100 @@ int main(int argc, char **argv)
     }
     // if (branch_trace.nbranches < 1000)
     //     return 0;
+
+
+    {
+        // belady cache replacement for icache
+
+        struct arena_mark snap = arena_snap(temp);
+
+        // - word-indexed data cache to store more scattered accesses (unsure if keep icache at dw-indexed)
+        // - (novelty?): load balancing across reuse windows (pull line prefetches and dirty line writebacks into earlier,
+        // less-busier windows, even ahead of prefetch distance)
+        // - see if Belady access patterns repeat
+        const struct sub_block_shape sb_cache_line = {
+            .align_nbits    = 1, // double-word, log2(8B / (4B/word)) = 1
+            .nbranch_slots  = UINT64_MAX
+        };
+
+        struct basic_block_trace icache_line_access_trace = write_bb_trace(persist, branch_trace.b_infos, branch_trace.nbranches, &sb_cache_line); // @Fixme: this is an abuse of the function
+        const struct basic_block *bbs = icache_line_access_trace.bbs;
+        const u64 nbbs = icache_line_access_trace.nbbs;
+
+        u64 *next_from_dw = arena_push_array(temp, next_from_dw, BIN_NDWORDS);
+        u64 *next = arena_push_array(temp, next, nbbs);
+        for (u64 i = 0; i < BIN_NDWORDS; ++i)
+            next_from_dw[i] = UINT64_MAX;
+
+        for (u64 i = 0; i < nbbs; ++i) {
+            const u64 bb_idx = nbbs-1 - i;
+            const pc_t dw = dwaddr_from_waddr(bbs[bb_idx].entry_pcw);
+            // struct basic_block
+            next[bb_idx] = next_from_dw[dw];
+            next_from_dw[dw] = bb_idx;
+        }
+
+        // assume fully associative cache
+        const u64 cache_ndws[] = {1, 2, 4, 8, 16, 32, 64};
+        printf("nbbs:       %llu\n", nbbs);
+        for (u64 ndw_i = 0; ndw_i < carray_len(cache_ndws); ++ndw_i) {
+
+        const u64 cache_ndw = cache_ndws[ndw_i];
+        __Assert(cache_ndw <= 64);
+        u64     cache_vld = 0;
+        pc_t    cache_dw[cache_ndw];
+        u64     cache_next[cache_ndw]; // @Consider: accelerate with SIMD search over array, or max heap (if care)
+
+        u64 nread_dws = 0;
+        for (u64 i = 0; i < nbbs; ++i) {
+            const pc_t dw = dwaddr_from_waddr(bbs[i].entry_pcw);
+
+            b8 hit = 0;
+            u64 read_way;
+            // trust only if full (i.e. all valid):
+            u64 victim_way  = 0;
+            u64 victim_next = 0;
+            for (u64 way = 0; way < cache_ndw; ++way) {
+                const b8 way_vld = (cache_vld >> way) & 1;
+                if (way_vld && (cache_dw[way] == dw)) {
+                    hit = 1;
+                    read_way = way;
+                }
+
+                if (cache_next[way] > victim_next) {
+                    victim_way  = way;
+                    victim_next = cache_next[way];
+                }
+            }
+
+            if (!hit) {
+                const b8 full = cache_vld == mask_from_nbits(cache_ndw);
+                ++nread_dws;
+                if (full) {
+                    if (next[i] >= victim_next) {
+                        // used later than everything in cache: read the block from main memory but do not store in cache
+                        continue;
+                    }
+                    read_way = victim_way;
+                } else {
+                    read_way = __builtin_ctzll((~cache_vld) & mask_from_nbits(cache_ndw));
+                }
+            }
+
+            cache_vld |= (1ull << read_way);
+            cache_dw[read_way] = dw;
+            cache_next[read_way] = next[i];
+
+        }
+        printf("%4llu nread_dws:  %llu\n", cache_ndw, nread_dws);
+
+        }
+
+        arena_rewind(snap);
+    }
+
+
+    // return 0;
 
     const struct sub_block_shape sb_64B3S  = {
         .align_nbits    = 4, // log2(64B / (4B/word)) = 4
